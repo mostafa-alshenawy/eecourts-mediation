@@ -110,6 +110,40 @@
             return list;
         }
 
+        window.resolveSecretaryForCase = function(c) {
+            const user = window.currentUser;
+            const schedules = Array.isArray(window.db?.schedules) ? window.db.schedules : [];
+            const clean = (v) => String(v || '').trim();
+            const isValidSec = (v) => v && v !== 'غير محدد';
+
+            if (!user) {
+                return { secretaryName: isValidSec(c?.secretaryName) ? clean(c.secretaryName) : '', needsSelection: true, reason: 'none' };
+            }
+
+            if (user.role === 'أمين سر') {
+                return { secretaryName: clean(user.fullName), needsSelection: false, reason: 'user_is_secretary' };
+            }
+
+            if (user.role === 'قاضي تحضير' || user.role === 'مدير إدارة') {
+                const dayMatches = schedules.filter(s =>
+                    clean(s.judge) === clean(user.fullName) &&
+                    (!c?.dayStr || !s.day || clean(s.day) === clean(c.dayStr)) &&
+                    isValidSec(s.sec)
+                );
+                const fallbackMatches = schedules.filter(s => clean(s.judge) === clean(user.fullName) && isValidSec(s.sec));
+                const matched = dayMatches[0] || fallbackMatches[0];
+                if (matched) {
+                    return { secretaryName: clean(matched.sec), needsSelection: false, reason: 'schedule_assigned' };
+                }
+                const currentCaseSec = isValidSec(c?.secretaryName) ? clean(c.secretaryName) : '';
+                return { secretaryName: currentCaseSec, needsSelection: true, reason: 'no_schedule_for_judge' };
+            }
+
+            // مدير نظام أو أدوار أخرى
+            const caseSec = isValidSec(c?.secretaryName) ? clean(c.secretaryName) : '';
+            return { secretaryName: caseSec, needsSelection: !caseSec, reason: 'admin_check' };
+        }
+
         window.hashPassword = async function(msg) {
             const msgBuffer = new TextEncoder().encode(msg);
             const hashBuffer = await crypto.subtle.digest('SHA-256', msgBuffer);
@@ -146,7 +180,7 @@
                     const foundUser = window.db.users.find(u => u.id === window.currentUser.id);
                     if(foundUser) { window.currentUser = foundUser; window.updateUserPointsDisplay(); }
                     const activeTag = document.activeElement?.tagName;
-                    if(window.activeTab !== 'caseDetails' && activeTag !== 'INPUT' && activeTag !== 'TEXTAREA') {
+                    if(window.activeTab !== 'caseDetails' && activeTag !== 'INPUT' && activeTag !== 'TEXTAREA' && activeTag !== 'SELECT') {
                         window.switchTab(window.activeTab);
                     }
                 }
@@ -794,6 +828,14 @@
                                 <button type="button" onclick="updateCaseDateFromWA()" class="bg-amber-600 hover:bg-amber-500 text-white font-bold py-1.5 px-3 rounded text-xs">تحديث وتجديد النص</button>
                             </div>
                         </div>
+                        <div id="waSecretaryBox" class="hidden bg-slate-950 border border-amber-500/40 rounded-lg p-3 mb-3 text-xs">
+                            <label class="block text-amber-300 font-bold mb-1.5"><i class="fa-solid fa-user-tie ml-1"></i> لا يوجد أمين سر معيّن لك في جدول العمل؛ اختر أمين السر المختص:</label>
+                            <select id="waSecretarySelect" onchange="onWASecretaryChange()" class="w-full bg-slate-800 border border-slate-700 rounded p-2 text-white text-xs"></select>
+                        </div>
+                        <div id="waSecretaryAssignedBadge" class="hidden bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2 mb-3 text-xs text-emerald-300 flex items-center justify-between">
+                            <span><i class="fa-solid fa-user-check ml-1"></i> أمين السر المعتمد في الرسالة: <strong id="waSecretaryAssignedName"></strong></span>
+                            <span id="waSecretarySourceLabel" class="text-[10px] text-emerald-400/80"></span>
+                        </div>
                         <textarea id="waMsg1" rows="7" class="w-full bg-slate-800 border border-slate-700 rounded p-3 text-xs text-white mb-2 outline-none focus:border-emerald-500"></textarea>
                         <button id="waSendBtn1" onclick="executeSendWA(1)" class="bg-emerald-600 hover:bg-emerald-500 w-full py-2.5 text-xs font-bold text-white rounded mb-5 transition-colors shadow-lg"><i class="fa-regular fa-paper-plane ml-1"></i> إرسال الإخطار</button>
                         <textarea id="waMsg2" rows="3" disabled class="w-full bg-slate-950 border border-slate-800 text-slate-500 rounded p-3 text-xs mb-2 cursor-not-allowed"></textarea>
@@ -1055,11 +1097,21 @@
                         if(!partyName || window.isInvalidCaseNumberLabel(partyName)) return;
 
                         const entry = { name: partyName, phone };
-                        if(/مدعي\s*عليه|مدعى\s*عليه/i.test(partyType)) defendants.push(entry);
+                        const normType = window.normalizeArabicKey(partyType);
+                        const isDefendant =
+                            normType.includes('مدعي عليه') ||
+                            normType.includes('مدعى عليه') ||
+                            normType.includes('المستأنف ضده') ||
+                            normType.includes('المستانف ضده') ||
+                            normType.includes('منفذ ضده') ||
+                            normType.includes('معلن اليه');
+
+                        if(isDefendant) defendants.push(entry);
                         else claimants.push(entry);
                     });
 
                     if(claimants.length || defendants.length) {
+                        const resolvedSec = window.resolveSecretaryForCase({ dayStr: standardDayName, secretaryName: '' });
                         parsedCases.push({
                             id: 'case_' + Date.now() + '_' + fIdx,
                             caseNum: joinedCaseNum,
@@ -1068,7 +1120,7 @@
                             dateStr: standardFormattedDate,
                             dayStr: standardDayName,
                             timeStr: standardArabicTime,
-                            secretaryName: window.currentUser.role === 'أمين سر' ? window.currentUser.fullName : 'غير محدد',
+                            secretaryName: resolvedSec.secretaryName || 'غير محدد',
                             creator: window.currentUser.fullName,
                             createdAt: window.getCairoDateTimeString(),
                             notificationsSent: []
@@ -1211,11 +1263,10 @@
                 [...(c.claimants || []), ...(c.defendants || [])].forEach(p => {
                     if(p.phone) window.autoSaveEntity(p.name, p.phone, window.currentUser.fullName);
                 });
-                window.db.cases.unshift({
+                const caseObj = {
                     id: c.id,
                     caseNum: window.sanitizeCaseNumber(c.caseNum) || 'غير محدد',
                     claimants: (c.claimants || []).map(p => ({ name: window.encrypt(p.name), phone: window.encrypt(p.phone || '') })),
-                    defendants: (c.defendants || []).map(p => ({ name: window.encrypt(p.name), phone: window.encrypt(p.phone || '') })),
                     dateStr: c.dateStr,
                     dayStr: c.dayStr,
                     timeStr: c.timeStr,
@@ -1223,7 +1274,11 @@
                     creator: c.creator,
                     createdAt: c.createdAt,
                     notificationsSent: []
-                });
+                };
+                if (c.defendants && c.defendants.length > 0) {
+                    caseObj.defendants = c.defendants.map(p => ({ name: window.encrypt(p.name), phone: window.encrypt(p.phone || '') }));
+                }
+                window.db.cases.unshift(caseObj);
                 window.addPoints(0.5);
             });
 
@@ -1266,7 +1321,7 @@
                 <tr class="hover:bg-slate-800/60 transition-colors">
                     <td class="p-3 font-bold text-amber-400 font-mono">${c.caseNum}</td>
                     <td class="p-3 text-[11px]">${c._claimantsList.map(cl => `<div class="mb-1 text-slate-200 border-r-2 border-amber-500 pr-1">${cl.name}</div>`).join('')}</td>
-                    <td class="p-3 text-[11px]">${c._defendantsList.map(d => `<div class="mb-1 bg-slate-900 p-1 rounded border border-slate-700">${d.name}</div>`).join('')}</td>
+                    <td class="p-3 text-[11px]">${c._defendantsList.length ? c._defendantsList.map(d => `<div class="mb-1 bg-slate-900 p-1 rounded border border-slate-700">${d.name}</div>`).join('') : '<span class="text-rose-400 text-[10px]">غير مسجل (أضفه من التفاصيل)</span>'}</td>
                     <td class="p-3 text-xs"><span class="bg-slate-900 px-2 py-1 rounded inline-block font-mono text-white">${c.dateStr}</span>${sentCount ? `<div class="text-[10px] text-emerald-400 mt-1">أُرسل (${sentCount})</div>` : ''}</td>
                     <td class="p-3">
                         <div class="flex flex-wrap gap-1 justify-center items-center">
@@ -1310,6 +1365,22 @@
             }
         }
 
+        window.addMissingDefendantInDetails = function(caseId) {
+            const c = window.db.cases.find(x => x.id === caseId);
+            if(!c) return;
+            const nameInput = document.getElementById('newDefName');
+            const phoneInput = document.getElementById('newDefPhone');
+            const defName = (nameInput?.value || '').trim();
+            const defPhone = window.normalizePhone(phoneInput?.value || '');
+            if(!defName) { alert('يرجى إدخال اسم المدعى عليه أولاً.'); return; }
+            if(!Array.isArray(c.defendants)) c.defendants = [];
+            c.defendants.push({ name: window.encrypt(defName), phone: window.encrypt(defPhone) });
+            window.autoSaveEntity(defName, defPhone, window.currentUser.fullName);
+            window.logActivity('إضافة مدعى عليه', `إضافة المدعى عليه ${defName} للدعوى ${c.caseNum}`);
+            window.saveDB();
+            window.openCaseDetails(caseId);
+        }
+
         window.openCaseDetails = function(id) {
             const c = window.db.cases.find(x => x.id === id); if(!c) return;
             window.switchTab('caseDetails');
@@ -1349,12 +1420,19 @@
                                     `).join('')}
                                 </div>
                                 <div class="md:col-span-2"><h4 class="block text-slate-300 mb-2 font-bold text-amber-500">المدعى عليهم</h4>
-                                    ${c._defendantsList.map((d, i) => `
+                                    ${c._defendantsList.length ? c._defendantsList.map((d, i) => `
                                         <div class="flex gap-2 mb-2">
                                             <input type="text" id="detDName_${i}" value="${d.name}" class="w-1/2 bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}>
                                             <input type="text" id="detDPhone_${i}" value="${d.phone}" placeholder="رقم الهاتف (اختياري)" class="w-1/2 bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}>
                                         </div>
-                                    `).join('')}
+                                    `).join('') : '<p class="text-rose-400 text-[11px] mb-2">لا يوجد مدعى عليه مسجل في هذه الدعوى.</p>'}
+                                    ${!isSec ? `
+                                        <div class="flex flex-col sm:flex-row gap-2 mt-3 p-3 bg-slate-950 rounded border border-slate-800">
+                                            <input type="text" id="newDefName" placeholder="اسم المدعى عليه لإضافته..." class="sm:w-1/2 bg-slate-800 rounded p-2 text-white">
+                                            <input type="tel" id="newDefPhone" placeholder="رقم هاتف المدعى عليه (اختياري)" class="sm:w-1/3 bg-slate-800 rounded p-2 text-white">
+                                            <button type="button" onclick="addMissingDefendantInDetails('${id}')" class="sm:w-1/6 bg-emerald-700 hover:bg-emerald-600 text-white font-bold rounded p-2 transition">+ إضافة</button>
+                                        </div>
+                                    ` : ''}
                                 </div>
                                 ${!isSec ? `<div class="md:col-span-2 mt-2"><button type="submit" class="bg-amber-600 hover:bg-amber-500 text-white font-bold px-4 py-2 rounded transition-colors w-full shadow">حفظ التعديلات على البيانات</button></div>` : '<div class="md:col-span-2 text-slate-500 text-center mt-2">ليس لديك صلاحية لتعديل البيانات</div>'}
                             </form>
@@ -1402,46 +1480,99 @@
                 };
             });
             
-            if (!Array.isArray(c.defendants)) { c.defendants = c.defendants ? Object.values(c.defendants) : []; }
-            c._defendantsList.forEach((d, i) => {
-                c.defendants[i] = {
-                    name: window.encrypt(document.getElementById(`detDName_${i}`).value),
-                    phone: window.encrypt(window.normalizePhone(document.getElementById(`detDPhone_${i}`).value))
-                };
-            });
+            if (c._defendantsList && c._defendantsList.length > 0) {
+                if (!Array.isArray(c.defendants)) { c.defendants = c.defendants ? Object.values(c.defendants) : []; }
+                c._defendantsList.forEach((d, i) => {
+                    c.defendants[i] = {
+                        name: window.encrypt(document.getElementById(`detDName_${i}`).value),
+                        phone: window.encrypt(window.normalizePhone(document.getElementById(`detDPhone_${i}`).value))
+                    };
+                });
+            }
             
             window.logActivity('تعديل قضية', `تعديل بيانات القضية ${c.caseNum}`);
             window.saveDB(); alert('تم حفظ التعديلات بنجاح'); window.openCaseDetails(id);
         }
 
-        window.buildWAFirstMessage = function(c, targetType, targetName, claimantsList, defsList) {
+        window.buildWAFirstMessage = function(c, targetType, targetName, claimantsList, defsList, overrideSecretaryName = '') {
             const tmpl = targetType === 'defendant'
                 ? (window.db.msg1DefendantTemplate || defaultDB.msg1DefendantTemplate)
                 : (window.db.msg1ClaimantTemplate || defaultDB.msg1ClaimantTemplate);
 
-            const cleanClaimants = (claimantsList || []).map(cl => String(cl.name || '').trim()).filter(Boolean);
-            const cleanDefs = (defsList || []).map(d => String(d.name || '').trim()).filter(Boolean);
+            const norm = (v) => String(v || '').replace(/\s+/g, ' ').trim();
+            const safeDec = (v) => {
+                const s = norm(v);
+                if (!s) return '';
+                try { return norm(window.decrypt ? window.decrypt(s) : s); } catch { return s; }
+            };
 
-            const allClaimantsString = cleanClaimants.length > 0 ? cleanClaimants.join(' و ') : 'غير محدد';
-            const allDefsString = cleanDefs.length > 0 ? cleanDefs.join(' و ') : 'غير محدد';
+            const pullNames = (src) => {
+                if (!src) return [];
+                const arr = Array.isArray(src) ? src : (typeof src === 'object' ? Object.values(src) : [src]);
+                return arr.map(item => {
+                    if (typeof item === 'string') return safeDec(item);
+                    if (item && typeof item === 'object') return safeDec(item.name ?? item.fullName ?? item.title ?? '');
+                    return '';
+                }).filter(Boolean);
+            };
 
-            const finalDefendant = targetType === 'defendant'
-                ? (String(targetName || '').trim() || allDefsString)
-                : allDefsString;
+            const claimants = [
+                ...pullNames(claimantsList),
+                ...pullNames(c?.claimants),
+                safeDec(c?.claimant),
+                safeDec(c?.claimantName)
+            ];
 
-            const finalClaimant = targetType === 'claimant'
-                ? (String(targetName || '').trim() || allClaimantsString)
-                : allClaimantsString;
+            const defendants = [
+                ...pullNames(defsList),
+                ...pullNames(c?.defendants),
+                safeDec(c?.defendant),
+                safeDec(c?.defendantName)
+            ];
 
-            return tmpl
-                .replace(/\[اسم المدعى عليه\]/g, finalDefendant)
-                .replace(/\[اسم المدعي\]/g, finalClaimant)
-                .replace(/\[رقم الدعوى\]/g, c.caseNum || 'غير محدد')
-                .replace(/\[اليوم\]/g, c.dayStr || '')
-                .replace(/\[التاريخ\]/g, c.dateStr || '')
-                .replace(/\[الساعة\]/g, c.timeStr || '')
-                .replace(/\[اسم أمين السر\]/g, c.secretaryName || 'غير محدد')
+            const uniq = (arr) => [...new Set(arr.filter(Boolean))];
+            const uClaimants = uniq(claimants);
+            const uDefendants = uniq(defendants);
+
+            const target = norm(targetName) || (targetType === 'defendant' ? uDefendants[0] : uClaimants[0]) || '';
+            const normKey = (s) => s.replace(/[أإآا]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').toLowerCase();
+            const targetKey = normKey(target);
+
+            const otherCandidates = targetType === 'defendant' ? uClaimants : uDefendants;
+            const filteredOthers = uniq(otherCandidates.filter(n => normKey(n) !== targetKey));
+            const otherString = filteredOthers.length ? filteredOthers.join(' و ') : 'غير محدد';
+
+            const finalDefendant = targetType === 'defendant' ? (target || 'غير محدد') : otherString;
+            const finalClaimant  = targetType === 'claimant'  ? (target || 'غير محدد') : otherString;
+
+            const resolvedSec = norm(overrideSecretaryName) || window.resolveSecretaryForCase(c).secretaryName || 'غير محدد';
+
+            return String(tmpl)
+                .replace(/\[اسم المدعى عليه\]|\[اسم المدعي عليه\]|\{defendant\}|\{\{defendant\}\}/g, finalDefendant)
+                .replace(/\[اسم المدعي\]|\{claimant\}|\{\{claimant\}\}/g, finalClaimant)
+                .replace(/\[رقم الدعوى\]|\{caseNum\}/g, norm(c?.caseNum) || 'غير محدد')
+                .replace(/\[اليوم\]|\{day\}/g, norm(c?.dayStr))
+                .replace(/\[التاريخ\]|\{date\}/g, norm(c?.dateStr))
+                .replace(/\[الساعة\]|\{time\}/g, norm(c?.timeStr))
+                .replace(/\[اسم أمين السر\]|\{secretary\}/g, resolvedSec)
                 + "\n\nموقع المحكمة: https://maps.app.goo.gl/Bp8cKHfzuBj5fniy7";
+        }
+
+        window.onWASecretaryChange = function() {
+            const ctx = window.activeWhatsappContext;
+            if(!ctx) return;
+            const c = window.db.cases.find(x => x.id === ctx.caseId);
+            if(!c) return;
+            const sel = document.getElementById('waSecretarySelect');
+            const chosen = (sel?.value || '').trim();
+            ctx.resolvedSecretaryName = chosen;
+            if(chosen && window.currentUser?.role !== 'أمين سر') {
+                c.secretaryName = chosen;
+                window.saveDB();
+            }
+            const claimantsList = window.extractPartyList(c, 'claimants', 'claimant', 'claimantPhone');
+            const defsList = window.extractPartyList(c, 'defendants', 'defendant', 'defendantPhone');
+            document.getElementById('waMsg1').value = window.buildWAFirstMessage(c, ctx.targetType, ctx.targetName, claimantsList, defsList, chosen);
         }
 
         window.prepWA = function(caseId, targetType, targetIndex) {
@@ -1459,8 +1590,32 @@
                 targetName = defsList[targetIndex].name;
                 targetPhone = defsList[targetIndex].phone;
             }
-            
-            window.activeWhatsappContext = { caseId, targetType, targetIndex, targetName, targetPhone };
+
+            const secInfo = window.resolveSecretaryForCase(c);
+            const secretaries = (window.db.users || []).filter(u => u.role === 'أمين سر');
+            const secBox = document.getElementById('waSecretaryBox');
+            const secSelect = document.getElementById('waSecretarySelect');
+            const secBadge = document.getElementById('waSecretaryAssignedBadge');
+            const secNameEl = document.getElementById('waSecretaryAssignedName');
+            const secSourceEl = document.getElementById('waSecretarySourceLabel');
+
+            let activeSecretary = secInfo.secretaryName;
+
+            if(secInfo.needsSelection) {
+                secBox.classList.remove('hidden');
+                secBadge.classList.add('hidden');
+                const opts = [`<option value="">-- اختر أمين السر المختص --</option>`]
+                    .concat(secretaries.map(s => `<option value="${s.fullName}">${s.fullName}</option>`));
+                secSelect.innerHTML = opts.join('');
+                if(activeSecretary) secSelect.value = activeSecretary;
+            } else {
+                secBox.classList.add('hidden');
+                secBadge.classList.remove('hidden');
+                secNameEl.innerText = activeSecretary || 'غير محدد';
+                secSourceEl.innerText = secInfo.reason === 'user_is_secretary' ? '(حسابك الحالي)' : '(من جدول العمل)';
+            }
+
+            window.activeWhatsappContext = { caseId, targetType, targetIndex, targetName, targetPhone, resolvedSecretaryName: activeSecretary };
             const wasSent = (c.notificationsSent || []).some(n => n.targetName === targetName);
             
             document.getElementById('waTitle').innerHTML = `<i class="fa-brands fa-whatsapp ml-1 text-emerald-400"></i> ${wasSent ? 'إعادة إرسال إلى' : 'إرسال إلى'}: ${targetName} (${c.caseNum})`;
@@ -1474,7 +1629,7 @@
                 warnEl.classList.add('hidden');
             }
             
-            document.getElementById('waMsg1').value = window.buildWAFirstMessage(c, targetType, targetName, claimantsList, defsList);
+            document.getElementById('waMsg1').value = window.buildWAFirstMessage(c, targetType, targetName, claimantsList, defsList, activeSecretary);
             document.getElementById('waMsg2').value = window.db.msg2Template;
             document.getElementById('waModal').classList.remove('hidden');
         }
@@ -1503,6 +1658,19 @@
             const c = window.db.cases.find(x => x.id === window.activeWhatsappContext.caseId);
             const ctx = window.activeWhatsappContext;
             if(!ctx.targetPhone) { alert('لا يوجد رقم هاتف مسجل لهذا الطرف؛ يمكنك إضافته من تفاصيل الدعوى.'); return; }
+
+            if(msgNum === 1) {
+                const secInfo = window.resolveSecretaryForCase(c);
+                const selectedSec = (document.getElementById('waSecretarySelect')?.value || '').trim();
+                const finalSec = secInfo.needsSelection ? (selectedSec || ctx.resolvedSecretaryName) : secInfo.secretaryName;
+                if(!finalSec || finalSec === 'غير محدد') {
+                    alert('يرجى اختيار أمين السر المختص قبل إرسال الإخطار.');
+                    return;
+                }
+                if(window.currentUser?.role !== 'أمين سر') {
+                    c.secretaryName = finalSec;
+                }
+            }
 
             let cleanPhone = ctx.targetPhone.replace(/[^0-9]/g, ''); if (cleanPhone.startsWith('01')) cleanPhone = '2' + cleanPhone;
             
