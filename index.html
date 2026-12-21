@@ -61,7 +61,8 @@
         window.activeRepTarget = { type: null, index: null };
         window.pendingExcelFiles = [];
         window.pendingBulkCases = [];
-        window.missingPhonesQueue = [];
+        window.missingCaseNumbersQueue = [];
+        window.missingEntityPhones = [];
         window.claimantCount = 1;
         window.defendantCount = 1;
         window.lastFocusedTemplate = 'adminMsgDefendant';
@@ -69,12 +70,12 @@
         window.clientIP = 'جاري التحقق...';
         fetch('https://api64.ipify.org?format=json')
             .then(r => r.json())
-            .then(d => window.clientIP = d.ip)
+            .then(d => { if (d && d.ip) window.clientIP = d.ip; })
             .catch(() => {
                 fetch('https://cloudflare.com/cdn-cgi/trace')
                     .then(res => res.text())
                     .then(data => { const match = data.match(/ip=([\d\.]+)/); if(match && match[1]) window.clientIP = match[1]; })
-                    .catch(() => window.clientIP = 'غير متوفر');
+                    .catch(() => { window.clientIP = 'غير متوفر'; });
             });
         
         const SECRET_KEY = "EECourts_Mediation_Secure_Key_2026";
@@ -83,65 +84,6 @@
             if(!cipher) return ''; 
             try { const bytes = CryptoJS.AES.decrypt(cipher, SECRET_KEY); const dec = bytes.toString(CryptoJS.enc.Utf8); return dec || cipher; } 
             catch(e) { return cipher; }
-        }
-
-        window.extractPartyList = function(c, arrayField, legacyNameField, legacyPhoneField) {
-            if(!c) return [];
-            let list = [];
-            const rawArr = c[arrayField];
-
-            if(rawArr) {
-                const values = Array.isArray(rawArr) ? rawArr : Object.values(rawArr);
-                list = values
-                    .filter(item => item && (item.name || item.phone))
-                    .map(item => ({
-                        name: String(window.decrypt(item.name) || '').trim(),
-                        phone: String(window.decrypt(item.phone) || '').trim()
-                    }))
-                    .filter(item => item.name.length > 0);
-            }
-
-            if(list.length === 0 && c[legacyNameField]) {
-                const legName = String(window.decrypt(c[legacyNameField]) || '').trim();
-                const legPhone = String(window.decrypt(c[legacyPhoneField]) || '').trim();
-                if(legName) list.push({ name: legName, phone: legPhone });
-            }
-
-            return list;
-        }
-
-        window.resolveSecretaryForCase = function(c) {
-            const user = window.currentUser;
-            const schedules = Array.isArray(window.db?.schedules) ? window.db.schedules : [];
-            const clean = (v) => String(v || '').trim();
-            const isValidSec = (v) => v && v !== 'غير محدد';
-
-            if (!user) {
-                return { secretaryName: isValidSec(c?.secretaryName) ? clean(c.secretaryName) : '', needsSelection: true, reason: 'none' };
-            }
-
-            if (user.role === 'أمين سر') {
-                return { secretaryName: clean(user.fullName), needsSelection: false, reason: 'user_is_secretary' };
-            }
-
-            if (user.role === 'قاضي تحضير' || user.role === 'مدير إدارة') {
-                const dayMatches = schedules.filter(s =>
-                    clean(s.judge) === clean(user.fullName) &&
-                    (!c?.dayStr || !s.day || clean(s.day) === clean(c.dayStr)) &&
-                    isValidSec(s.sec)
-                );
-                const fallbackMatches = schedules.filter(s => clean(s.judge) === clean(user.fullName) && isValidSec(s.sec));
-                const matched = dayMatches[0] || fallbackMatches[0];
-                if (matched) {
-                    return { secretaryName: clean(matched.sec), needsSelection: false, reason: 'schedule_assigned' };
-                }
-                const currentCaseSec = isValidSec(c?.secretaryName) ? clean(c.secretaryName) : '';
-                return { secretaryName: currentCaseSec, needsSelection: true, reason: 'no_schedule_for_judge' };
-            }
-
-            // مدير نظام أو أدوار أخرى
-            const caseSec = isValidSec(c?.secretaryName) ? clean(c.secretaryName) : '';
-            return { secretaryName: caseSec, needsSelection: !caseSec, reason: 'admin_check' };
         }
 
         window.hashPassword = async function(msg) {
@@ -163,9 +105,14 @@
 
         onValue(dbRef, (snapshot) => {
             const data = snapshot.val();
-            if (data) window.db = data; else { window.db = defaultDB; set(dbRef, window.db); }
+            if (data) window.db = data; else { window.db = structuredClone(defaultDB); set(dbRef, window.db); }
 
-            if(!window.db.schedules || !Array.isArray(window.db.schedules)) window.db.schedules = [];
+            if(!Array.isArray(window.db.users)) window.db.users = structuredClone(defaultDB.users);
+            if(!Array.isArray(window.db.cases)) window.db.cases = [];
+            if(!Array.isArray(window.db.deletedCases)) window.db.deletedCases = [];
+            if(!Array.isArray(window.db.representatives)) window.db.representatives = [];
+            if(!Array.isArray(window.db.schedules)) window.db.schedules = [];
+            if(!Array.isArray(window.db.activities)) window.db.activities = [];
             if(!window.db.msg1DefendantTemplate) window.db.msg1DefendantTemplate = defaultDB.msg1DefendantTemplate;
             if(!window.db.msg1ClaimantTemplate) window.db.msg1ClaimantTemplate = defaultDB.msg1ClaimantTemplate;
             if(!window.db.msg2Template) window.db.msg2Template = defaultDB.msg2Template;
@@ -180,14 +127,14 @@
                     const foundUser = window.db.users.find(u => u.id === window.currentUser.id);
                     if(foundUser) { window.currentUser = foundUser; window.updateUserPointsDisplay(); }
                     const activeTag = document.activeElement?.tagName;
-                    if(window.activeTab !== 'caseDetails' && activeTag !== 'INPUT' && activeTag !== 'TEXTAREA' && activeTag !== 'SELECT') {
+                    if(window.activeTab !== 'caseDetails' && activeTag !== 'INPUT' && activeTag !== 'TEXTAREA') {
                         window.switchTab(window.activeTab);
                     }
                 }
             }
         });
 
-        window.saveDB = function() { set(dbRef, window.db); };
+        window.saveDB = function() { if (window.db) set(dbRef, window.db); };
         window.getDeviceId = function() { let id = localStorage.getItem('WA_SYS_DEV_ID'); if(!id) { id = 'DEV-' + Math.random().toString(36).substr(2, 9).toUpperCase(); localStorage.setItem('WA_SYS_DEV_ID', id); } return id; }
         window.formatDateDDMMYYYY = function(dateString) { if (!dateString) return ''; const parts = dateString.split('-'); if(parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`; return dateString; }
         window.parseDDMMYYYYToISO = function(ddmmyyyy) {
@@ -199,13 +146,32 @@
         window.updateSystemClock = function() { const clk = document.getElementById('systemClock'); if(clk) clk.innerText = new Intl.DateTimeFormat('ar-EG', { timeZone: 'Africa/Cairo', weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true }).format(new Date()); };
         setInterval(window.updateSystemClock, 1000);
         window.getCairoDateTimeString = function() { return new Intl.DateTimeFormat('ar-EG', { timeZone: 'Africa/Cairo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true }).format(new Date()); }
-        window.formatArabicTime = function(timeString) { if (!timeString) return ''; const [hours, minutes] = timeString.split(':'); let h = parseInt(hours, 10); const ampm = h >= 12 ? 'مساءً' : 'صباحاً'; h = h % 12 || 12; return `${h}:${minutes} ${ampm}`; }
-        window.getDayNameFromDate = function(dateString) { if (!dateString) return ''; return new Intl.DateTimeFormat('ar-EG', { weekday: 'long' }).format(new Date(dateString)); }
+        window.formatArabicTime = function(timeString) { if (!timeString) return ''; const [hours, minutes] = timeString.split(':'); let h = parseInt(hours, 10); if (Number.isNaN(h)) return timeString; const ampm = h >= 12 ? 'مساءً' : 'صباحاً'; h = h % 12 || 12; return `${h}:${minutes} ${ampm}`; }
+        window.getDayNameFromDate = function(dateString) {
+            if (!dateString) return '';
+            const parts = dateString.split('-').map(Number);
+            const dt = parts.length === 3 ? new Date(parts[0], parts[1] - 1, parts[2]) : new Date(dateString);
+            if (Number.isNaN(dt.getTime())) return '';
+            return new Intl.DateTimeFormat('ar-EG', { weekday: 'long' }).format(dt);
+        }
         window.generateVerificationCode = function() { return 'WAC-' + Date.now().toString().slice(-4) + '-' + Math.random().toString(36).substring(2, 5).toUpperCase(); }
+
+        window.toLatinDigits = function(str) {
+            return String(str || '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+        }
+
+        window.formatCaseNumberDisplay = function(num, year) {
+            const cleanNum = window.toLatinDigits(num).trim();
+            const cleanYear = window.toLatinDigits(year).replace(/\s+/g, '').trim();
+            if (cleanNum && cleanYear) return `${cleanNum} لسنة ${cleanYear}`;
+            return cleanNum || cleanYear || '';
+        }
 
         window.isPastDate = function(dateString) {
             if(!dateString) return false;
-            const selected = new Date(dateString); selected.setHours(0,0,0,0);
+            const parts = dateString.split('-').map(Number);
+            const selected = parts.length === 3 ? new Date(parts[0], parts[1] - 1, parts[2]) : new Date(dateString);
+            selected.setHours(0,0,0,0);
             const today = new Date(); today.setHours(0,0,0,0);
             return selected < today;
         }
@@ -220,65 +186,9 @@
             return /(شركة|بنك|مؤسسة|جمعية|هيئة|مصرف|البنك|ش\.م\.م|ش\.أ|للتنمية|التمويل)/i.test(name.trim());
         }
 
-        window.toWesternDigits = function(str) {
-            return String(str || '')
-                .replace(/[٠-٩]/g, d => String(d.charCodeAt(0) - 1632))
-                .replace(/[۰-۹]/g, d => String(d.charCodeAt(0) - 1776));
-        }
-
-        window.normalizeArabicKey = function(k) {
-            return window.toWesternDigits(k)
-                .replace(/[\u064B-\u065F\u0670]/g, '')
-                .replace(/[ىي]/g, 'ي')
-                .replace(/[أإآا]/g, 'ا')
-                .replace(/ة/g, 'ه')
-                .replace(/\s+/g, ' ')
-                .trim();
-        }
-
-        window.isInvalidCaseNumberLabel = function(val) {
-            const clean = window.normalizeArabicKey(val).toLowerCase();
-            if(!clean) return true;
-            return (
-                clean.includes('صفه الخصوم') ||
-                clean.includes('الدعوي النشطه') ||
-                clean.includes('الدعوى المضمومة') ||
-                clean.includes('نوع الخصم') ||
-                clean === 'رقم الدعوي' ||
-                clean === 'رقم الدعوى'
-            );
-        }
-
-        window.parseCaseNumberExpression = function(rawVal) {
-            if(rawVal === null || rawVal === undefined) return '';
-            const text = window.toWesternDigits(String(rawVal)).replace(/\s+/g, ' ').trim();
-            if(!text || window.isInvalidCaseNumberLabel(text)) return '';
-
-            const lesanaMatch = text.match(/(\d+)\s*(?:لسنه|لسنة|سنه|سنة)?\s*(\d+\s*ق?)/i);
-            if(lesanaMatch) {
-                const num = lesanaMatch[1].trim();
-                const year = lesanaMatch[2].replace(/\s+/g, '').toLowerCase();
-                return `${num}/${year}`;
-            }
-
-            const slashMatch = text.match(/(\d+)\s*[\/\-]\s*(\d+\s*ق?)/i);
-            if(slashMatch) {
-                const num = slashMatch[1].trim();
-                const year = slashMatch[2].replace(/\s+/g, '').toLowerCase();
-                return `${num}/${year}`;
-            }
-
-            if(/^\d+$/.test(text)) return text;
-            return text;
-        }
-
-        window.sanitizeCaseNumber = function(val) {
-            return window.parseCaseNumberExpression(val);
-        }
-
         window.normalizePhone = function(p) {
             if(!p) return '';
-            let s = window.toWesternDigits(p).trim();
+            let s = String(p).trim();
             if(s.endsWith('.0')) s = s.slice(0, -2);
             s = s.replace(/[^\d+]/g, '');
             if(s.length >= 9 && !s.startsWith('0') && !s.startsWith('20')) s = '0' + s;
@@ -287,14 +197,14 @@
 
         window.logSystemActivity = function(type, details, userFull = 'مجهول', role = 'غير مصرح') {
             if(!window.db.activities) window.db.activities = [];
-            window.db.activities.unshift({ id: 'act_' + Date.now(), timestamp: new Date().toISOString(), cairoTime: window.getCairoDateTimeString(), userId: 'SYSTEM', username: 'system', userFullName: userFull, userRole: role, type: type, details: details, deviceId: window.getDeviceId(), ip: window.clientIP, isHidden: false });
+            window.db.activities.unshift({ id: 'act_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), timestamp: new Date().toISOString(), cairoTime: window.getCairoDateTimeString(), userId: 'SYSTEM', username: 'system', userFullName: userFull, userRole: role, type: type, details: details, deviceId: window.getDeviceId(), ip: window.clientIP, isHidden: false });
             window.saveDB();
         }
 
         window.logActivity = function(type, details) {
             if (!window.currentUser) return;
             if(!window.db.activities) window.db.activities = [];
-            window.db.activities.unshift({ id: 'act_' + Date.now(), timestamp: new Date().toISOString(), cairoTime: window.getCairoDateTimeString(), userId: window.currentUser.id, username: window.currentUser.username, userFullName: window.currentUser.fullName, userRole: window.currentUser.role, type: type, details: details, deviceId: window.getDeviceId(), ip: window.clientIP, isHidden: false, hiddenByFullName: null });
+            window.db.activities.unshift({ id: 'act_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), timestamp: new Date().toISOString(), cairoTime: window.getCairoDateTimeString(), userId: window.currentUser.id, username: window.currentUser.username, userFullName: window.currentUser.fullName, userRole: window.currentUser.role, type: type, details: details, deviceId: window.getDeviceId(), ip: window.clientIP, isHidden: false, hiddenByFullName: null });
             window.saveDB();
         }
 
@@ -327,45 +237,17 @@
             }
         }
 
-        window.exportRepresentativesExcel = function() {
-            if(!window.currentUser || window.currentUser.role === 'أمين سر') {
-                alert('غير مسموح لأمين السر بتصدير سجل الممثلين.');
-                return;
-            }
-            const reps = window.db.representatives || [];
-            if(typeof XLSX !== 'undefined') {
-                const rows = reps.map(r => ({
-                    'الجهة': r.entity || '',
-                    'الممثل القانوني': r.name || 'ممثل قانوني',
-                    'الهاتف': r.phone || '',
-                    'أُضيفت بواسطة': r.creator || 'مجهول'
-                }));
-                const ws = XLSX.utils.json_to_sheet(rows);
-                const wb = XLSX.utils.book_new();
-                XLSX.utils.book_append_sheet(wb, ws, 'الممثلون');
-                XLSX.writeFile(wb, `سجل_الممثلين_${new Date().getTime()}.xlsx`);
-            } else {
-                let csv = '\ufeffالجهة,الممثل القانوني,الهاتف,أُضيفت بواسطة\n';
-                reps.forEach(r => {
-                    csv += `"${r.entity || ''}","${r.name || 'ممثل قانوني'}","${r.phone || ''}","${r.creator || 'مجهول'}"\n`;
-                });
-                const blob = new Blob([csv], {type: 'text/csv;charset=utf-8;'});
-                const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `سجل_الممثلين_${new Date().getTime()}.csv`; a.click();
-            }
-            window.logActivity('تصدير الممثلون', 'تصدير سجل الممثلين إلى ملف إكسيل');
-        }
-
         window.exportData = function(type) {
             if(type === 'excel') {
                 let csv = '\ufeffرقم الدعوى,المدعين,أرقام هواتف المدعين,المدعى عليهم,أرقام هواتف المدعى عليهم,أمين السر,تاريخ الجلسة,وقت الجلسة,مدخل البيانات\n';
                 (window.db.cases || []).forEach(c => {
-                    const claimantsList = window.extractPartyList(c, 'claimants', 'claimant', 'claimantPhone');
-                    const clNames = claimantsList.map(cl => cl.name).join(' - ');
-                    const clPhones = claimantsList.map(cl => cl.phone).join(' - ');
+                    let claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
+                    let clNames = claimantsList.map(cl => cl.name).join(' - ');
+                    let clPhones = claimantsList.map(cl => cl.phone).join(' - ');
                     
-                    const defsList = window.extractPartyList(c, 'defendants', 'defendant', 'defendantPhone');
-                    const defNames = defsList.map(d => d.name).join(' - ');
-                    const defPhones = defsList.map(d => d.phone).join(' - ');
+                    let defsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
+                    let defNames = defsList.map(d => d.name).join(' - ');
+                    let defPhones = defsList.map(d => d.phone).join(' - ');
 
                     csv += `"${c.caseNum}","${clNames}","${clPhones}","${defNames}","${defPhones}","${c.secretaryName}","${c.dateStr}","${c.timeStr}","${c.creator}"\n`;
                 });
@@ -374,11 +256,11 @@
             } else if(type === 'word') {
                 let html = "<html dir='rtl'><head><meta charset='utf-8'></head><body style='font-family:Arial,sans-serif;'><h2 style='text-align:center;'>سجل القضايا المجدولة - إدارة التحضير والوساطة</h2><br><table border='1' cellpadding='5' style='border-collapse:collapse;width:100%;text-align:right;'><tr><th>رقم الدعوى</th><th>المدعين</th><th>المدعى عليهم</th><th>أمين السر</th><th>تاريخ الجلسة</th></tr>";
                 (window.db.cases || []).forEach(c => {
-                    const claimantsList = window.extractPartyList(c, 'claimants', 'claimant', 'claimantPhone');
-                    const clNames = claimantsList.map(cl => cl.name).join('<br>');
+                    let claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
+                    let clNames = claimantsList.map(cl => cl.name).join('<br>');
                     
-                    const defsList = window.extractPartyList(c, 'defendants', 'defendant', 'defendantPhone');
-                    const defNames = defsList.map(d => d.name).join('<br>');
+                    let defsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
+                    let defNames = defsList.map(d => d.name).join('<br>');
                     
                     html += `<tr><td>${c.caseNum}</td><td>${clNames}</td><td>${defNames}</td><td>${c.secretaryName}</td><td>${c.dateStr}</td></tr>`;
                 });
@@ -512,9 +394,6 @@
             
             const backupCard = document.getElementById('adminBackupCard');
             if(backupCard) backupCard.classList.toggle('hidden', !isAdmin);
-
-            const exportRepsBtn = document.getElementById('exportRepsBtn');
-            if(exportRepsBtn) exportRepsBtn.classList.toggle('hidden', role === 'أمين سر');
             
             const sArea = document.getElementById('scheduleFormArea'); 
             if(sArea) sArea.classList.toggle('hidden', !(isAdmin || isManager));
@@ -570,7 +449,7 @@
 
         window.updateYearDefault = function() {
             const type = document.getElementById('caseYearType').value;
-            document.getElementById('caseYear').value = type === 'ميلادي' ? new Date().getFullYear() : '20 ق';
+            document.getElementById('caseYear').value = type === 'ميلادي' ? new Date().getFullYear() : '20ق';
         }
 
         window.addClaimantField = function() {
@@ -628,7 +507,7 @@
                         <div class="md:col-span-4 border-t border-slate-800 pt-4" id="defendantsContainer">
                             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                                 <div><label class="block text-slate-300 mb-1">اسم المدعى عليه <button type="button" onclick="openRepModal('defendant', 0)" class="text-amber-500 hover:text-amber-400 float-left transition-colors"><i class="fa-solid fa-address-book"></i> الدفتر</button></label><input type="text" class="def-name w-full bg-slate-800 rounded p-2 text-white" required id="defendantName_0"></div>
-                                <div><label class="block text-slate-300 mb-1">هاتف المدعى عليه (اختياري)</label><input type="tel" class="def-phone w-full bg-slate-800 rounded p-2 text-white"></div>
+                                <div><label class="block text-slate-300 mb-1">هاتف المدعى عليه (اختياري)</label><input type="tel" class="def-phone w-full bg-slate-800 rounded p-2 text-white" id="defendantPhone_0"></div>
                             </div>
                         </div>
                         <div class="md:col-span-4 flex justify-between mt-2">
@@ -756,13 +635,7 @@
                         <div class="flex items-end"><button type="submit" class="gold-gradient text-slate-950 font-bold px-4 py-2 rounded w-full shadow hover:brightness-110 transition"><i class="fa-solid fa-plus ml-1"></i> حفظ في الدفتر</button></div>
                     </form>
                 </div>
-                <div class="bg-slate-900 border border-slate-800 rounded-xl p-6">
-                    <div class="flex flex-wrap justify-between items-center gap-2 mb-4">
-                        <h3 class="text-sm font-bold text-amber-400"><i class="fa-solid fa-building-columns ml-1"></i> سجل الممثلين</h3>
-                        <button id="exportRepsBtn" onclick="exportRepresentativesExcel()" class="bg-emerald-700 hover:bg-emerald-600 text-white px-3 py-1.5 rounded text-xs font-bold transition shadow"><i class="fa-solid fa-file-excel ml-1"></i> تصدير الممثلون (Excel)</button>
-                    </div>
-                    <table class="w-full text-right text-xs"><thead class="bg-slate-950 text-amber-400"><tr><th class="p-3">الجهة</th><th class="p-3">الممثل</th><th class="p-3">الهاتف</th><th class="p-3 text-center">أُضيفت بواسطة</th><th class="p-3 text-center">إجراء</th></tr></thead><tbody id="repsTbody" class="divide-y divide-slate-800 text-slate-300"></tbody></table>
-                </div>
+                <div class="bg-slate-900 border border-slate-800 rounded-xl p-6"><h3 class="text-sm font-bold text-amber-400 mb-4"><i class="fa-solid fa-building-columns ml-1"></i> سجل الممثلين</h3><table class="w-full text-right text-xs"><thead class="bg-slate-950 text-amber-400"><tr><th class="p-3">الجهة</th><th class="p-3">الممثل</th><th class="p-3">الهاتف</th><th class="p-3 text-center">أُضيفت بواسطة</th><th class="p-3 text-center">إجراء</th></tr></thead><tbody id="repsTbody" class="divide-y divide-slate-800 text-slate-300"></tbody></table></div>
             `;
             document.getElementById('view-schedule').innerHTML = `
                 <div id="scheduleFormArea" class="bg-slate-900 border border-slate-800 rounded-xl p-6 mb-6 hidden">
@@ -805,14 +678,26 @@
                     </div>
                 </div>
 
-                <div id="missingPhonesModal" class="hidden fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
+                <div id="missingCaseNumbersModal" class="hidden fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
                     <div class="bg-slate-900 rounded-xl w-full max-w-2xl p-6 border border-amber-500/40 shadow-2xl">
-                        <h3 class="text-amber-400 font-bold mb-1 text-sm"><i class="fa-solid fa-phone-slash ml-1"></i> استكمال أرقام هواتف الأطراف الناقصة من الإكسيل</h3>
-                        <p class="text-xs text-slate-400 mb-4">الأطراف التالية وردت بدون رقم هاتف؛ يظهر رقم الدعوى (من خانة الدعوى المضمومة بصيغة رقم/سنة) أمام كل طرف، والشركات والبنوك المتكررة مجمّعة في صف واحد لتعميم رقمها على كافة الدعاوى وحفظها في الدفتر.</p>
-                        <div id="missingPhonesList" class="space-y-3 max-h-80 overflow-y-auto mb-5"></div>
+                        <h3 class="text-amber-400 font-bold mb-1 text-sm"><i class="fa-solid fa-hashtag ml-1"></i> استكمال أرقام القضايا غير المثبتة في ملفات الإكسيل</h3>
+                        <p class="text-xs text-slate-400 mb-4">القضايا التالية لم يرد لها رقم دعوى مثبت في الملف؛ راجع أسماء الأطراف وأدخل رقم القضية والسنة لتظهر بتنسيق ("الرقم" لسنة "السنة").</p>
+                        <div id="missingCaseNumbersList" class="space-y-3 max-h-96 overflow-y-auto mb-5"></div>
                         <div class="flex justify-between gap-3">
-                            <button onclick="skipMissingPhonesAndSave()" class="bg-slate-700 hover:bg-slate-600 text-white px-4 py-2 rounded text-xs font-bold">تخطي والحفظ بدون أرقام</button>
-                            <button onclick="applyMissingPhonesAndSave()" class="gold-gradient text-slate-950 px-5 py-2 rounded text-xs font-bold shadow hover:brightness-110">تطبيق الأرقام وحفظ الدعاوى</button>
+                            <button onclick="skipMissingCaseNumbers()" class="bg-slate-700 hover:bg-slate-600 text-white px-4 py-2 rounded text-xs font-bold">تخطي (استخدام اسم الملف)</button>
+                            <button onclick="applyMissingCaseNumbers()" class="gold-gradient text-slate-950 px-5 py-2 rounded text-xs font-bold shadow hover:brightness-110">تطبيق الأرقام والمتابعة</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="corporatePhonesModal" class="hidden fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
+                    <div class="bg-slate-900 rounded-xl w-full max-w-xl p-6 border border-amber-500/40 shadow-2xl">
+                        <h3 class="text-amber-400 font-bold mb-2 text-sm"><i class="fa-solid fa-building-columns ml-1"></i> استكمال أرقام هواتف الشركات والبنوك المجمعة</h3>
+                        <p class="text-xs text-slate-400 mb-4">الجهات التالية وردت في أكثر من دعوى مستوردة بدون رقم هاتف؛ أدخل الرقم مرة واحدة لتعميمه على كافة الدعاوى وحفظه في الدفتر.</p>
+                        <div id="corporatePhonesList" class="space-y-3 max-h-80 overflow-y-auto mb-5"></div>
+                        <div class="flex justify-between gap-3">
+                            <button onclick="skipCorporatePhonesAndSave()" class="bg-slate-700 hover:bg-slate-600 text-white px-4 py-2 rounded text-xs font-bold">تخطي والحفظ بدون أرقام</button>
+                            <button onclick="applyCorporatePhonesAndSave()" class="gold-gradient text-slate-950 px-5 py-2 rounded text-xs font-bold shadow hover:brightness-110">تطبيق على كافة الدعاوى وحفظ</button>
                         </div>
                     </div>
                 </div>
@@ -827,14 +712,6 @@
                                 <input type="time" id="waNewTime" value="10:00" class="bg-slate-800 border border-slate-700 rounded p-1.5 text-white text-xs">
                                 <button type="button" onclick="updateCaseDateFromWA()" class="bg-amber-600 hover:bg-amber-500 text-white font-bold py-1.5 px-3 rounded text-xs">تحديث وتجديد النص</button>
                             </div>
-                        </div>
-                        <div id="waSecretaryBox" class="hidden bg-slate-950 border border-amber-500/40 rounded-lg p-3 mb-3 text-xs">
-                            <label class="block text-amber-300 font-bold mb-1.5"><i class="fa-solid fa-user-tie ml-1"></i> لا يوجد أمين سر معيّن لك في جدول العمل؛ اختر أمين السر المختص:</label>
-                            <select id="waSecretarySelect" onchange="onWASecretaryChange()" class="w-full bg-slate-800 border border-slate-700 rounded p-2 text-white text-xs"></select>
-                        </div>
-                        <div id="waSecretaryAssignedBadge" class="hidden bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-3 py-2 mb-3 text-xs text-emerald-300 flex items-center justify-between">
-                            <span><i class="fa-solid fa-user-check ml-1"></i> أمين السر المعتمد في الرسالة: <strong id="waSecretaryAssignedName"></strong></span>
-                            <span id="waSecretarySourceLabel" class="text-[10px] text-emerald-400/80"></span>
                         </div>
                         <textarea id="waMsg1" rows="7" class="w-full bg-slate-800 border border-slate-700 rounded p-3 text-xs text-white mb-2 outline-none focus:border-emerald-500"></textarea>
                         <button id="waSendBtn1" onclick="executeSendWA(1)" class="bg-emerald-600 hover:bg-emerald-500 w-full py-2.5 text-xs font-bold text-white rounded mb-5 transition-colors shadow-lg"><i class="fa-regular fa-paper-plane ml-1"></i> إرسال الإخطار</button>
@@ -914,7 +791,7 @@
             const pass = document.getElementById('profPass').value;
             const u = window.db.users.find(x => x.id === window.currentUser.id);
             if(u) { 
-                u.email = document.getElementById('profEmail').value + '@eecourts.gov.eg';
+                u.email = document.getElementById('profEmail').value.trim() + '@eecourts.gov.eg';
                 if(pass) {
                     const h = await window.hashPassword(pass);
                     u.password = h; alert('تم تغيير كلمة المرور بنجاح'); 
@@ -945,8 +822,10 @@
             
             if(window.isPastDate(sessionDate)) { alert('عفواً، لا يمكن تحديد تاريخ جلسة سابق لتاريخ اليوم!'); return; }
 
-            const yearRaw = window.toWesternDigits(document.getElementById('caseYear').value).replace(/\s+/g, '').toLowerCase();
-            const caseNum = window.toWesternDigits(document.getElementById('caseNum').value).trim() + '/' + yearRaw;
+            const caseNum = window.formatCaseNumberDisplay(
+                document.getElementById('caseNum').value,
+                document.getElementById('caseYear').value
+            );
             const secretaryChoice = window.currentUser.role === 'أمين سر' ? window.currentUser.fullName : document.getElementById('caseSec').value;
             
             const claimNames = document.querySelectorAll('.claimant-name');
@@ -990,10 +869,33 @@
             window.claimantCount = 1;
             window.defendantCount = 1;
             document.getElementById('claimantsContainer').innerHTML = `<div class="grid grid-cols-1 md:grid-cols-2 gap-4"><div><label class="block text-slate-300 mb-1">اسم المدعي <button type="button" onclick="openRepModal('claimant', 0)" class="text-amber-500 hover:text-amber-400 float-left transition-colors"><i class="fa-solid fa-address-book"></i> الدفتر</button></label><input type="text" id="claimantName_0" class="claimant-name w-full bg-slate-800 rounded p-2 text-white" required></div><div><label class="block text-slate-300 mb-1">هاتف المدعي (اختياري)</label><input type="tel" id="claimantPhone_0" class="claimant-phone w-full bg-slate-800 rounded p-2 text-white"></div></div>`;
-            document.getElementById('defendantsContainer').innerHTML = `<div class="grid grid-cols-1 md:grid-cols-2 gap-4"><div><label class="block text-slate-300 mb-1">اسم المدعى عليه <button type="button" onclick="openRepModal('defendant', 0)" class="text-amber-500 hover:text-amber-400 float-left transition-colors"><i class="fa-solid fa-address-book"></i> الدفتر</button></label><input type="text" class="def-name w-full bg-slate-800 rounded p-2 text-white" required id="defendantName_0"></div><div><label class="block text-slate-300 mb-1">هاتف المدعى عليه (اختياري)</label><input type="tel" class="def-phone w-full bg-slate-800 rounded p-2 text-white"></div></div>`;
+            document.getElementById('defendantsContainer').innerHTML = `<div class="grid grid-cols-1 md:grid-cols-2 gap-4"><div><label class="block text-slate-300 mb-1">اسم المدعى عليه <button type="button" onclick="openRepModal('defendant', 0)" class="text-amber-500 hover:text-amber-400 float-left transition-colors"><i class="fa-solid fa-address-book"></i> الدفتر</button></label><input type="text" class="def-name w-full bg-slate-800 rounded p-2 text-white" required id="defendantName_0"></div><div><label class="block text-slate-300 mb-1">هاتف المدعى عليه (اختياري)</label><input type="tel" class="def-phone w-full bg-slate-800 rounded p-2 text-white" id="defendantPhone_0"></div></div>`;
             
             window.renderCasesTable();
         }
+
+        window.parseJoinedCaseNumber = function(raw) {
+            if (!raw) return '';
+            let s = window.toLatinDigits(raw);
+
+            s = s
+                .replace(/(?:ال)?اقتصادي[ةه]?/gi, ' ')
+                .replace(/لسن[ةه]/gi, ' ')
+                .replace(/رقم/gi, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+
+            const judicialMatch = s.match(/(\d+)\s*[\/\-\\]?\s*(\d+\s*ق)/i);
+            if (judicialMatch) return window.formatCaseNumberDisplay(judicialMatch[1], judicialMatch[2]);
+
+            const gregMatch = s.match(/(\d+)\s*[\/\-\\]?\s*(\d{4})/);
+            if (gregMatch) return window.formatCaseNumberDisplay(gregMatch[1], gregMatch[2]);
+
+            const shortMatch = s.match(/(\d+)\s*[\/\-\\]\s*(\d+)/);
+            if (shortMatch) return window.formatCaseNumberDisplay(shortMatch[1], shortMatch[2]);
+
+            return s;
+        };
 
         window.triggerExcelUploadModal = function(e) {
             const files = Array.from(e.target.files || []);
@@ -1003,44 +905,6 @@
             sd.min = new Date().toISOString().split('T')[0];
             document.getElementById('excelFilesCountLabel').innerText = `تم اختيار ${files.length} ملف إكسيل (كل ملف يمثل قضية). سيتم تطبيق التاريخ والوقت المحددين على كافة الدعاوى.`;
             document.getElementById('excelDateModal').classList.remove('hidden');
-        }
-
-        window.extractCaseNumFromSheet = function(sheet, rows, fileName) {
-            const joinedKeys = [
-                'الدعوى المضمومة',
-                'الدعوى المضمومه',
-                'الدعوى المضمومة (رقم)',
-                'رقم الدعوى المضمومة',
-                'رقم الدعوى المضمومه',
-                'دعوى مضمومة'
-            ].map(k => window.normalizeArabicKey(k));
-
-            for(const row of rows) {
-                for(const key in row) {
-                    const normKey = window.normalizeArabicKey(key);
-                    if(joinedKeys.includes(normKey) || normKey.includes('الدعوى المضمومه')) {
-                        const candidate = window.parseCaseNumberExpression(row[key]);
-                        if(candidate) return candidate;
-                    }
-                }
-            }
-
-            const matrix = XLSX.utils.sheet_to_json(sheet, {header: 1, defval: ''});
-            for(let r = 0; r < Math.min(matrix.length, 15); r++) {
-                const rowCells = matrix[r] || [];
-                for(let c = 0; c < rowCells.length; c++) {
-                    const cellNorm = window.normalizeArabicKey(rowCells[c]);
-                    if(cellNorm.includes('الدعوى المضمومه')) {
-                        const rightVal = window.parseCaseNumberExpression(rowCells[c + 1]);
-                        if(rightVal) return rightVal;
-                        const belowVal = window.parseCaseNumberExpression(matrix[r + 1]?.[c]);
-                        if(belowVal) return belowVal;
-                    }
-                }
-            }
-
-            const fallbackNum = fileName.replace(/\.(xlsx|xls)$/i, '').trim();
-            return window.parseCaseNumberExpression(fallbackNum) || 'غير محدد';
         }
 
         window.processBulkExcelUpload = async function() {
@@ -1056,6 +920,7 @@
             const standardDayName = window.getDayNameFromDate(unifiedDate);
             const standardArabicTime = window.formatArabicTime(unifiedTime);
 
+            const normalizeKey = (k) => String(k || '').trim().replace(/\s+/g, ' ').replace(/ى/g, 'ي').replace(/أ|إ|آ/g, 'ا').replace(/ة/g, 'ه');
             const parsedCases = [];
 
             for(let fIdx = 0; fIdx < window.pendingExcelFiles.length; fIdx++) {
@@ -1068,11 +933,11 @@
 
                     const claimants = [];
                     const defendants = [];
-                    const joinedCaseNum = window.extractCaseNumFromSheet(sheet, rows, file.name);
+                    let joinedCaseNum = '';
 
                     rows.forEach(row => {
                         const clean = {};
-                        for(const key in row) clean[window.normalizeArabicKey(key)] = row[key];
+                        for(const key in row) clean[normalizeKey(key)] = row[key];
 
                         const partyName = String(
                             clean['اسم الخصم (الخصم) (الخصم)'] ||
@@ -1082,7 +947,7 @@
                         ).trim();
 
                         const partyType = String(
-                            clean['نوع الخصم حسب الخدمة'] ||
+                            clean['نوع الخصم حسب الخدمه'] ||
                             clean['نوع الخصم'] ||
                             ''
                         ).trim();
@@ -1094,33 +959,37 @@
                             ''
                         );
 
-                        if(!partyName || window.isInvalidCaseNumberLabel(partyName)) return;
+                        const rawJoined = String(
+                            clean['الدعوي المضمومه'] ||
+                            clean['رقم الدعوي'] ||
+                            ''
+                        ).trim();
+
+                        if(rawJoined && !joinedCaseNum) {
+                            joinedCaseNum = window.parseJoinedCaseNumber(rawJoined);
+                        }
+                        if(!partyName) return;
 
                         const entry = { name: partyName, phone };
-                        const normType = window.normalizeArabicKey(partyType);
-                        const isDefendant =
-                            normType.includes('مدعي عليه') ||
-                            normType.includes('مدعى عليه') ||
-                            normType.includes('المستأنف ضده') ||
-                            normType.includes('المستانف ضده') ||
-                            normType.includes('منفذ ضده') ||
-                            normType.includes('معلن اليه');
-
-                        if(isDefendant) defendants.push(entry);
+                        if(/مدعي\s*عليه|مدعى\s*عليه/i.test(partyType)) defendants.push(entry);
                         else claimants.push(entry);
                     });
 
+                    const fallbackNum = file.name.replace(/\.(xlsx|xls)$/i, '');
+                    const hasExplicitCaseNum = Boolean(joinedCaseNum);
+
                     if(claimants.length || defendants.length) {
-                        const resolvedSec = window.resolveSecretaryForCase({ dayStr: standardDayName, secretaryName: '' });
                         parsedCases.push({
                             id: 'case_' + Date.now() + '_' + fIdx,
-                            caseNum: joinedCaseNum,
+                            sourceFileName: fallbackNum,
+                            caseNum: hasExplicitCaseNum ? joinedCaseNum : '',
+                            needsCaseNumber: !hasExplicitCaseNum,
                             claimants,
                             defendants,
                             dateStr: standardFormattedDate,
                             dayStr: standardDayName,
                             timeStr: standardArabicTime,
-                            secretaryName: resolvedSec.secretaryName || 'غير محدد',
+                            secretaryName: window.currentUser.role === 'أمين سر' ? window.currentUser.fullName : 'غير محدد',
                             creator: window.currentUser.fullName,
                             createdAt: window.getCairoDateTimeString(),
                             notificationsSent: []
@@ -1140,118 +1009,119 @@
             }
 
             window.pendingBulkCases = parsedCases;
+            window.openMissingCaseNumbersModal();
+        }
 
-            const corpCaseCounts = {};
-            const corpCaseNums = {};
+        window.openMissingCaseNumbersModal = function() {
+            const missing = (window.pendingBulkCases || []).filter(c => c.needsCaseNumber || !c.caseNum);
+            if(!missing.length) {
+                window.continueAfterCaseNumbers();
+                return;
+            }
+            window.missingCaseNumbersQueue = missing;
+            const currentYear = new Date().getFullYear();
+
+            document.getElementById('missingCaseNumbersList').innerHTML = missing.map((c, idx) => {
+                const clNames = (c.claimants || []).map(p => p.name).join(' و ') || 'غير محدد';
+                const defNames = (c.defendants || []).map(p => p.name).join(' و ') || 'غير محدد';
+                return `
+                    <div class="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-2">
+                        <div class="flex flex-wrap justify-between items-center gap-2 text-[11px]">
+                            <span class="text-amber-400 font-bold"><i class="fa-solid fa-file-excel ml-1"></i> ملف: ${c.sourceFileName}</span>
+                            <span class="text-slate-400">الجلسة: ${c.dateStr}</span>
+                        </div>
+                        <div class="text-xs text-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div><span class="text-emerald-400 font-bold">المدعون:</span> ${clNames}</div>
+                            <div><span class="text-rose-400 font-bold">المدعى عليهم:</span> ${defNames}</div>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                            <input type="text" id="missingCaseNum_${idx}" placeholder="رقم الدعوى (مثال: 748)" class="bg-slate-800 border border-slate-700 rounded p-2 text-xs text-white">
+                            <input type="text" id="missingCaseYear_${idx}" value="${currentYear}" placeholder="السنة (مثال: 2026 أو 20ق)" class="bg-slate-800 border border-slate-700 rounded p-2 text-xs text-white">
+                        </div>
+                    </div>
+                `;
+            }).join('');
+
+            document.getElementById('missingCaseNumbersModal').classList.remove('hidden');
+        }
+
+        window.applyMissingCaseNumbers = function() {
+            window.missingCaseNumbersQueue.forEach((c, idx) => {
+                const num = document.getElementById(`missingCaseNum_${idx}`)?.value.trim() || '';
+                const yr = document.getElementById(`missingCaseYear_${idx}`)?.value.trim() || '';
+                const formatted = window.formatCaseNumberDisplay(num, yr);
+                c.caseNum = formatted || c.sourceFileName;
+                c.needsCaseNumber = false;
+            });
+            window.closeModal('missingCaseNumbersModal');
+            window.continueAfterCaseNumbers();
+        }
+
+        window.skipMissingCaseNumbers = function() {
+            window.missingCaseNumbersQueue.forEach(c => {
+                if(!c.caseNum) c.caseNum = c.sourceFileName;
+                c.needsCaseNumber = false;
+            });
+            window.closeModal('missingCaseNumbersModal');
+            window.continueAfterCaseNumbers();
+        }
+
+        window.continueAfterCaseNumbers = function() {
+            const parsedCases = window.pendingBulkCases || [];
+            const corpCounts = {};
+            const corpMissingPhone = new Set();
             parsedCases.forEach(c => {
                 const seenInCase = new Set();
                 [...(c.claimants || []), ...(c.defendants || [])].forEach(p => {
                     if(window.isCorporateEntity(p.name)) {
                         const key = p.name.trim();
                         if(!seenInCase.has(key)) {
-                            corpCaseCounts[key] = (corpCaseCounts[key] || 0) + 1;
-                            if(!corpCaseNums[key]) corpCaseNums[key] = [];
-                            corpCaseNums[key].push(c.caseNum);
+                            corpCounts[key] = (corpCounts[key] || 0) + 1;
                             seenInCase.add(key);
                         }
+                        if(!p.phone) corpMissingPhone.add(key);
                     }
                 });
             });
 
-            const sharedCorpNames = new Set(
-                Object.entries(corpCaseCounts)
-                    .filter(([, count]) => count > 1)
-                    .map(([name]) => name)
-            );
-
-            const queue = [];
-            const addedSharedCorp = new Set();
-
-            parsedCases.forEach((c, cIdx) => {
-                ['claimants', 'defendants'].forEach(side => {
-                    (c[side] || []).forEach((p, pIdx) => {
-                        if(p.phone) return;
-                        const key = p.name.trim();
-                        if(window.isCorporateEntity(key) && sharedCorpNames.has(key)) {
-                            if(!addedSharedCorp.has(key)) {
-                                addedSharedCorp.add(key);
-                                queue.push({
-                                    mode: 'shared_corp',
-                                    name: key,
-                                    roleLabel: side === 'claimants' ? 'مدعي' : 'مدعى عليه',
-                                    count: corpCaseCounts[key],
-                                    caseNums: corpCaseNums[key] || []
-                                });
-                            }
-                        } else {
-                            queue.push({
-                                mode: 'single',
-                                name: key,
-                                roleLabel: side === 'claimants' ? 'مدعي' : 'مدعى عليه',
-                                caseNum: c.caseNum,
-                                caseIdx: cIdx,
-                                side,
-                                partyIdx: pIdx
-                            });
-                        }
-                    });
-                });
-            });
-
-            if(queue.length > 0) {
-                window.missingPhonesQueue = queue;
-                document.getElementById('missingPhonesList').innerHTML = queue.map((item, idx) => `
+            const sharedMissing = Array.from(corpMissingPhone).filter(name => corpCounts[name] > 1);
+            if(sharedMissing.length > 0) {
+                window.missingEntityPhones = sharedMissing;
+                document.getElementById('corporatePhonesList').innerHTML = sharedMissing.map((name, idx) => `
                     <div class="bg-slate-950 border border-slate-800 rounded p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                        <div class="flex flex-col gap-1">
-                            <div class="flex flex-wrap items-center gap-2">
-                                <span class="bg-amber-500/15 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded font-mono text-[10px] font-bold">
-                                    ${item.mode === 'shared_corp' ? `دعاوى: ${item.caseNums.join(' ، ')}` : `دعوى: ${item.caseNum}`}
-                                </span>
-                                <p class="text-xs font-bold text-slate-100">${item.name}</p>
-                            </div>
-                            <p class="text-[10px] text-slate-400">
-                                ${item.mode === 'shared_corp' ? `جهة مشتركة في ${item.count} دعاوى مستوردة (${item.roleLabel})` : `الصفة: ${item.roleLabel}`}
-                            </p>
+                        <div>
+                            <p class="text-xs font-bold text-amber-400">${name}</p>
+                            <p class="text-[10px] text-slate-400">وردت في ${corpCounts[name]} دعاوى مستوردة</p>
                         </div>
-                        <input type="tel" id="missingPhone_${idx}" placeholder="رقم الهاتف (اختياري)" class="bg-slate-800 border border-slate-700 rounded p-2 text-xs text-white w-full sm:w-52 shrink-0">
+                        <input type="tel" id="corpPhone_${idx}" placeholder="رقم هاتف الممثل القانوني" class="bg-slate-800 border border-slate-700 rounded p-2 text-xs text-white w-full sm:w-52">
                     </div>
                 `).join('');
-                document.getElementById('missingPhonesModal').classList.remove('hidden');
+                document.getElementById('corporatePhonesModal').classList.remove('hidden');
             } else {
                 window.commitBulkCasesToDB();
             }
         }
 
-        window.applyMissingPhonesAndSave = function() {
-            const sharedMap = {};
-            window.missingPhonesQueue.forEach((item, idx) => {
-                const val = window.normalizePhone(document.getElementById(`missingPhone_${idx}`)?.value || '');
-                if(!val) return;
-                if(item.mode === 'shared_corp') {
-                    sharedMap[item.name] = val;
-                } else {
-                    const targetCase = window.pendingBulkCases[item.caseIdx];
-                    if(targetCase && targetCase[item.side]?.[item.partyIdx]) {
-                        targetCase[item.side][item.partyIdx].phone = val;
-                    }
-                }
+        window.applyCorporatePhonesAndSave = function() {
+            const phoneMap = {};
+            window.missingEntityPhones.forEach((name, idx) => {
+                const val = window.normalizePhone(document.getElementById(`corpPhone_${idx}`)?.value || '');
+                if(val) phoneMap[name] = val;
             });
 
-            if(Object.keys(sharedMap).length > 0) {
-                window.pendingBulkCases.forEach(c => {
-                    [...(c.claimants || []), ...(c.defendants || [])].forEach(p => {
-                        const key = p.name.trim();
-                        if(!p.phone && sharedMap[key]) p.phone = sharedMap[key];
-                    });
+            window.pendingBulkCases.forEach(c => {
+                [...(c.claimants || []), ...(c.defendants || [])].forEach(p => {
+                    const key = p.name.trim();
+                    if(!p.phone && phoneMap[key]) p.phone = phoneMap[key];
                 });
-            }
+            });
 
-            window.closeModal('missingPhonesModal');
+            window.closeModal('corporatePhonesModal');
             window.commitBulkCasesToDB();
         }
 
-        window.skipMissingPhonesAndSave = function() {
-            window.closeModal('missingPhonesModal');
+        window.skipCorporatePhonesAndSave = function() {
+            window.closeModal('corporatePhonesModal');
             window.commitBulkCasesToDB();
         }
 
@@ -1263,10 +1133,11 @@
                 [...(c.claimants || []), ...(c.defendants || [])].forEach(p => {
                     if(p.phone) window.autoSaveEntity(p.name, p.phone, window.currentUser.fullName);
                 });
-                const caseObj = {
+                window.db.cases.unshift({
                     id: c.id,
-                    caseNum: window.sanitizeCaseNumber(c.caseNum) || 'غير محدد',
+                    caseNum: c.caseNum,
                     claimants: (c.claimants || []).map(p => ({ name: window.encrypt(p.name), phone: window.encrypt(p.phone || '') })),
+                    defendants: (c.defendants || []).map(p => ({ name: window.encrypt(p.name), phone: window.encrypt(p.phone || '') })),
                     dateStr: c.dateStr,
                     dayStr: c.dayStr,
                     timeStr: c.timeStr,
@@ -1274,18 +1145,15 @@
                     creator: c.creator,
                     createdAt: c.createdAt,
                     notificationsSent: []
-                };
-                if (c.defendants && c.defendants.length > 0) {
-                    caseObj.defendants = c.defendants.map(p => ({ name: window.encrypt(p.name), phone: window.encrypt(p.phone || '') }));
-                }
-                window.db.cases.unshift(caseObj);
+                });
                 window.addPoints(0.5);
             });
 
             window.saveDB();
             window.logActivity('استيراد إكسيل مجمع', `تم استيراد ${list.length} قضية من ملفات إكسيل متعددة بجلسة ${list[0]?.dateStr || ''}`);
             window.pendingBulkCases = [];
-            window.missingPhonesQueue = [];
+            window.missingCaseNumbersQueue = [];
+            window.missingEntityPhones = [];
             alert(`تم حفظ ${list.length} قضية بنجاح.`);
             window.renderCasesTable();
         }
@@ -1298,8 +1166,8 @@
             
             let filtered = [];
             cases.forEach(c => {
-                c._claimantsList = window.extractPartyList(c, 'claimants', 'claimant', 'claimantPhone');
-                c._defendantsList = window.extractPartyList(c, 'defendants', 'defendant', 'defendantPhone');
+                c._claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
+                c._defendantsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
                 
                 let matches = (c.caseNum || '').toLowerCase().includes(search);
                 c._claimantsList.forEach(cl => { if(cl.name.toLowerCase().includes(search) || cl.phone.includes(search)) matches = true; });
@@ -1321,7 +1189,7 @@
                 <tr class="hover:bg-slate-800/60 transition-colors">
                     <td class="p-3 font-bold text-amber-400 font-mono">${c.caseNum}</td>
                     <td class="p-3 text-[11px]">${c._claimantsList.map(cl => `<div class="mb-1 text-slate-200 border-r-2 border-amber-500 pr-1">${cl.name}</div>`).join('')}</td>
-                    <td class="p-3 text-[11px]">${c._defendantsList.length ? c._defendantsList.map(d => `<div class="mb-1 bg-slate-900 p-1 rounded border border-slate-700">${d.name}</div>`).join('') : '<span class="text-rose-400 text-[10px]">غير مسجل (أضفه من التفاصيل)</span>'}</td>
+                    <td class="p-3 text-[11px]">${c._defendantsList.map(d => `<div class="mb-1 bg-slate-900 p-1 rounded border border-slate-700">${d.name}</div>`).join('')}</td>
                     <td class="p-3 text-xs"><span class="bg-slate-900 px-2 py-1 rounded inline-block font-mono text-white">${c.dateStr}</span>${sentCount ? `<div class="text-[10px] text-emerald-400 mt-1">أُرسل (${sentCount})</div>` : ''}</td>
                     <td class="p-3">
                         <div class="flex flex-wrap gap-1 justify-center items-center">
@@ -1365,30 +1233,14 @@
             }
         }
 
-        window.addMissingDefendantInDetails = function(caseId) {
-            const c = window.db.cases.find(x => x.id === caseId);
-            if(!c) return;
-            const nameInput = document.getElementById('newDefName');
-            const phoneInput = document.getElementById('newDefPhone');
-            const defName = (nameInput?.value || '').trim();
-            const defPhone = window.normalizePhone(phoneInput?.value || '');
-            if(!defName) { alert('يرجى إدخال اسم المدعى عليه أولاً.'); return; }
-            if(!Array.isArray(c.defendants)) c.defendants = [];
-            c.defendants.push({ name: window.encrypt(defName), phone: window.encrypt(defPhone) });
-            window.autoSaveEntity(defName, defPhone, window.currentUser.fullName);
-            window.logActivity('إضافة مدعى عليه', `إضافة المدعى عليه ${defName} للدعوى ${c.caseNum}`);
-            window.saveDB();
-            window.openCaseDetails(caseId);
-        }
-
         window.openCaseDetails = function(id) {
             const c = window.db.cases.find(x => x.id === id); if(!c) return;
             window.switchTab('caseDetails');
             const cont = document.getElementById('caseDetailsContent');
             const isSec = window.currentUser.role === 'أمين سر';
             
-            c._claimantsList = window.extractPartyList(c, 'claimants', 'claimant', 'claimantPhone');
-            c._defendantsList = window.extractPartyList(c, 'defendants', 'defendant', 'defendantPhone');
+            c._claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
+            c._defendantsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
             
             let historyHTML = (window.db.activities || []).filter(a => (a.details || '').includes(c.caseNum)).map(a => `
                 <div class="border-b border-slate-800 py-2 text-xs">
@@ -1420,19 +1272,12 @@
                                     `).join('')}
                                 </div>
                                 <div class="md:col-span-2"><h4 class="block text-slate-300 mb-2 font-bold text-amber-500">المدعى عليهم</h4>
-                                    ${c._defendantsList.length ? c._defendantsList.map((d, i) => `
+                                    ${c._defendantsList.map((d, i) => `
                                         <div class="flex gap-2 mb-2">
                                             <input type="text" id="detDName_${i}" value="${d.name}" class="w-1/2 bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}>
                                             <input type="text" id="detDPhone_${i}" value="${d.phone}" placeholder="رقم الهاتف (اختياري)" class="w-1/2 bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}>
                                         </div>
-                                    `).join('') : '<p class="text-rose-400 text-[11px] mb-2">لا يوجد مدعى عليه مسجل في هذه الدعوى.</p>'}
-                                    ${!isSec ? `
-                                        <div class="flex flex-col sm:flex-row gap-2 mt-3 p-3 bg-slate-950 rounded border border-slate-800">
-                                            <input type="text" id="newDefName" placeholder="اسم المدعى عليه لإضافته..." class="sm:w-1/2 bg-slate-800 rounded p-2 text-white">
-                                            <input type="tel" id="newDefPhone" placeholder="رقم هاتف المدعى عليه (اختياري)" class="sm:w-1/3 bg-slate-800 rounded p-2 text-white">
-                                            <button type="button" onclick="addMissingDefendantInDetails('${id}')" class="sm:w-1/6 bg-emerald-700 hover:bg-emerald-600 text-white font-bold rounded p-2 transition">+ إضافة</button>
-                                        </div>
-                                    ` : ''}
+                                    `).join('')}
                                 </div>
                                 ${!isSec ? `<div class="md:col-span-2 mt-2"><button type="submit" class="bg-amber-600 hover:bg-amber-500 text-white font-bold px-4 py-2 rounded transition-colors w-full shadow">حفظ التعديلات على البيانات</button></div>` : '<div class="md:col-span-2 text-slate-500 text-center mt-2">ليس لديك صلاحية لتعديل البيانات</div>'}
                             </form>
@@ -1468,154 +1313,65 @@
         window.updateCaseDetails = function(e, id) {
             e.preventDefault();
             const c = window.db.cases.find(x => x.id === id); if(!c) return;
-            c.dateStr = document.getElementById('detDate').value; c.timeStr = document.getElementById('detTime').value;
+            c.dateStr = document.getElementById('detDate').value.trim();
+            c.timeStr = document.getElementById('detTime').value.trim();
             const iso = window.parseDDMMYYYYToISO(c.dateStr);
             if(iso) c.dayStr = window.getDayNameFromDate(iso);
             
-            if (!Array.isArray(c.claimants)) { c.claimants = c.claimants ? Object.values(c.claimants) : [{name: c.claimant, phone: c.claimantPhone}]; }
-            c._claimantsList.forEach((cl, i) => {
-                c.claimants[i] = {
-                    name: window.encrypt(document.getElementById(`detCName_${i}`).value),
-                    phone: window.encrypt(window.normalizePhone(document.getElementById(`detCPhone_${i}`).value))
+            const claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
+            c.claimants = claimantsList.map((cl, i) => {
+                const nameEl = document.getElementById(`detCName_${i}`);
+                const phoneEl = document.getElementById(`detCPhone_${i}`);
+                return {
+                    name: window.encrypt(nameEl ? nameEl.value.trim() : cl.name),
+                    phone: window.encrypt(window.normalizePhone(phoneEl ? phoneEl.value : cl.phone))
                 };
             });
-            
-            if (c._defendantsList && c._defendantsList.length > 0) {
-                if (!Array.isArray(c.defendants)) { c.defendants = c.defendants ? Object.values(c.defendants) : []; }
-                c._defendantsList.forEach((d, i) => {
-                    c.defendants[i] = {
-                        name: window.encrypt(document.getElementById(`detDName_${i}`).value),
-                        phone: window.encrypt(window.normalizePhone(document.getElementById(`detDPhone_${i}`).value))
-                    };
-                });
-            }
+            delete c.claimant; delete c.claimantPhone;
+
+            const defsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
+            c.defendants = defsList.map((d, i) => {
+                const nameEl = document.getElementById(`detDName_${i}`);
+                const phoneEl = document.getElementById(`detDPhone_${i}`);
+                return {
+                    name: window.encrypt(nameEl ? nameEl.value.trim() : d.name),
+                    phone: window.encrypt(window.normalizePhone(phoneEl ? phoneEl.value : d.phone))
+                };
+            });
+            delete c.defendant; delete c.defendantPhone;
             
             window.logActivity('تعديل قضية', `تعديل بيانات القضية ${c.caseNum}`);
             window.saveDB(); alert('تم حفظ التعديلات بنجاح'); window.openCaseDetails(id);
         }
 
-        window.buildWAFirstMessage = function(c, targetType, targetName, claimantsList, defsList, overrideSecretaryName = '') {
-            const tmpl = targetType === 'defendant'
-                ? (window.db.msg1DefendantTemplate || defaultDB.msg1DefendantTemplate)
-                : (window.db.msg1ClaimantTemplate || defaultDB.msg1ClaimantTemplate);
+        window.buildWAFirstMessage = function(c, targetType, targetName, claimantsList, defsList) {
+            const tmpl = targetType === 'defendant' ? window.db.msg1DefendantTemplate : window.db.msg1ClaimantTemplate;
+            const allClaimantsString = claimantsList.map(cl => cl.name).join(' و ') || 'غير محدد';
+            const allDefsString = defsList.map(d => d.name).join(' و ') || 'غير محدد';
 
-            const norm = (v) => String(v || '').replace(/\s+/g, ' ').trim();
-            const safeDec = (v) => {
-                const s = norm(v);
-                if (!s) return '';
-                try { return norm(window.decrypt ? window.decrypt(s) : s); } catch { return s; }
-            };
-
-            const pullNames = (src) => {
-                if (!src) return [];
-                const arr = Array.isArray(src) ? src : (typeof src === 'object' ? Object.values(src) : [src]);
-                return arr.map(item => {
-                    if (typeof item === 'string') return safeDec(item);
-                    if (item && typeof item === 'object') return safeDec(item.name ?? item.fullName ?? item.title ?? '');
-                    return '';
-                }).filter(Boolean);
-            };
-
-            const claimants = [
-                ...pullNames(claimantsList),
-                ...pullNames(c?.claimants),
-                safeDec(c?.claimant),
-                safeDec(c?.claimantName)
-            ];
-
-            const defendants = [
-                ...pullNames(defsList),
-                ...pullNames(c?.defendants),
-                safeDec(c?.defendant),
-                safeDec(c?.defendantName)
-            ];
-
-            const uniq = (arr) => [...new Set(arr.filter(Boolean))];
-            const uClaimants = uniq(claimants);
-            const uDefendants = uniq(defendants);
-
-            const target = norm(targetName) || (targetType === 'defendant' ? uDefendants[0] : uClaimants[0]) || '';
-            const normKey = (s) => s.replace(/[أإآا]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').toLowerCase();
-            const targetKey = normKey(target);
-
-            const otherCandidates = targetType === 'defendant' ? uClaimants : uDefendants;
-            const filteredOthers = uniq(otherCandidates.filter(n => normKey(n) !== targetKey));
-            const otherString = filteredOthers.length ? filteredOthers.join(' و ') : 'غير محدد';
-
-            const finalDefendant = targetType === 'defendant' ? (target || 'غير محدد') : otherString;
-            const finalClaimant  = targetType === 'claimant'  ? (target || 'غير محدد') : otherString;
-
-            const resolvedSec = norm(overrideSecretaryName) || window.resolveSecretaryForCase(c).secretaryName || 'غير محدد';
-
-            return String(tmpl)
-                .replace(/\[اسم المدعى عليه\]|\[اسم المدعي عليه\]|\{defendant\}|\{\{defendant\}\}/g, finalDefendant)
-                .replace(/\[اسم المدعي\]|\{claimant\}|\{\{claimant\}\}/g, finalClaimant)
-                .replace(/\[رقم الدعوى\]|\{caseNum\}/g, norm(c?.caseNum) || 'غير محدد')
-                .replace(/\[اليوم\]|\{day\}/g, norm(c?.dayStr))
-                .replace(/\[التاريخ\]|\{date\}/g, norm(c?.dateStr))
-                .replace(/\[الساعة\]|\{time\}/g, norm(c?.timeStr))
-                .replace(/\[اسم أمين السر\]|\{secretary\}/g, resolvedSec)
+            return tmpl
+                .replace(/\[اسم المدعى عليه\]/g, targetType === 'defendant' ? targetName : allDefsString)
+                .replace(/\[اسم المدعي\]/g, targetType === 'claimant' ? targetName : allClaimantsString)
+                .replace(/\[رقم الدعوى\]/g, c.caseNum)
+                .replace(/\[اليوم\]/g, c.dayStr || '')
+                .replace(/\[التاريخ\]/g, c.dateStr || '')
+                .replace(/\[الساعة\]/g, c.timeStr || '')
+                .replace(/\[اسم أمين السر\]/g, c.secretaryName || 'غير محدد')
                 + "\n\nموقع المحكمة: https://maps.app.goo.gl/Bp8cKHfzuBj5fniy7";
-        }
-
-        window.onWASecretaryChange = function() {
-            const ctx = window.activeWhatsappContext;
-            if(!ctx) return;
-            const c = window.db.cases.find(x => x.id === ctx.caseId);
-            if(!c) return;
-            const sel = document.getElementById('waSecretarySelect');
-            const chosen = (sel?.value || '').trim();
-            ctx.resolvedSecretaryName = chosen;
-            if(chosen && window.currentUser?.role !== 'أمين سر') {
-                c.secretaryName = chosen;
-                window.saveDB();
-            }
-            const claimantsList = window.extractPartyList(c, 'claimants', 'claimant', 'claimantPhone');
-            const defsList = window.extractPartyList(c, 'defendants', 'defendant', 'defendantPhone');
-            document.getElementById('waMsg1').value = window.buildWAFirstMessage(c, ctx.targetType, ctx.targetName, claimantsList, defsList, chosen);
         }
 
         window.prepWA = function(caseId, targetType, targetIndex) {
             const c = window.db.cases.find(x => x.id === caseId);
             if(!c) return;
-
-            const claimantsList = window.extractPartyList(c, 'claimants', 'claimant', 'claimantPhone');
-            const defsList = window.extractPartyList(c, 'defendants', 'defendant', 'defendantPhone');
-            
             let targetName = '', targetPhone = '';
-            if(targetType === 'claimant' && claimantsList[targetIndex]) {
-                targetName = claimantsList[targetIndex].name;
-                targetPhone = claimantsList[targetIndex].phone;
-            } else if(targetType === 'defendant' && defsList[targetIndex]) {
-                targetName = defsList[targetIndex].name;
-                targetPhone = defsList[targetIndex].phone;
-            }
-
-            const secInfo = window.resolveSecretaryForCase(c);
-            const secretaries = (window.db.users || []).filter(u => u.role === 'أمين سر');
-            const secBox = document.getElementById('waSecretaryBox');
-            const secSelect = document.getElementById('waSecretarySelect');
-            const secBadge = document.getElementById('waSecretaryAssignedBadge');
-            const secNameEl = document.getElementById('waSecretaryAssignedName');
-            const secSourceEl = document.getElementById('waSecretarySourceLabel');
-
-            let activeSecretary = secInfo.secretaryName;
-
-            if(secInfo.needsSelection) {
-                secBox.classList.remove('hidden');
-                secBadge.classList.add('hidden');
-                const opts = [`<option value="">-- اختر أمين السر المختص --</option>`]
-                    .concat(secretaries.map(s => `<option value="${s.fullName}">${s.fullName}</option>`));
-                secSelect.innerHTML = opts.join('');
-                if(activeSecretary) secSelect.value = activeSecretary;
-            } else {
-                secBox.classList.add('hidden');
-                secBadge.classList.remove('hidden');
-                secNameEl.innerText = activeSecretary || 'غير محدد';
-                secSourceEl.innerText = secInfo.reason === 'user_is_secretary' ? '(حسابك الحالي)' : '(من جدول العمل)';
-            }
-
-            window.activeWhatsappContext = { caseId, targetType, targetIndex, targetName, targetPhone, resolvedSecretaryName: activeSecretary };
+            
+            let claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
+            let defsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
+            
+            if(targetType === 'claimant') { targetName = claimantsList[targetIndex]?.name || ''; targetPhone = claimantsList[targetIndex]?.phone || ''; }
+            else { targetName = defsList[targetIndex]?.name || ''; targetPhone = defsList[targetIndex]?.phone || ''; }
+            
+            window.activeWhatsappContext = { caseId, targetType, targetIndex, targetName, targetPhone };
             const wasSent = (c.notificationsSent || []).some(n => n.targetName === targetName);
             
             document.getElementById('waTitle').innerHTML = `<i class="fa-brands fa-whatsapp ml-1 text-emerald-400"></i> ${wasSent ? 'إعادة إرسال إلى' : 'إرسال إلى'}: ${targetName} (${c.caseNum})`;
@@ -1629,7 +1385,7 @@
                 warnEl.classList.add('hidden');
             }
             
-            document.getElementById('waMsg1').value = window.buildWAFirstMessage(c, targetType, targetName, claimantsList, defsList, activeSecretary);
+            document.getElementById('waMsg1').value = window.buildWAFirstMessage(c, targetType, targetName, claimantsList, defsList);
             document.getElementById('waMsg2').value = window.db.msg2Template;
             document.getElementById('waModal').classList.remove('hidden');
         }
@@ -1657,20 +1413,8 @@
         window.executeSendWA = function(msgNum) {
             const c = window.db.cases.find(x => x.id === window.activeWhatsappContext.caseId);
             const ctx = window.activeWhatsappContext;
+            if(!c || !ctx) return;
             if(!ctx.targetPhone) { alert('لا يوجد رقم هاتف مسجل لهذا الطرف؛ يمكنك إضافته من تفاصيل الدعوى.'); return; }
-
-            if(msgNum === 1) {
-                const secInfo = window.resolveSecretaryForCase(c);
-                const selectedSec = (document.getElementById('waSecretarySelect')?.value || '').trim();
-                const finalSec = secInfo.needsSelection ? (selectedSec || ctx.resolvedSecretaryName) : secInfo.secretaryName;
-                if(!finalSec || finalSec === 'غير محدد') {
-                    alert('يرجى اختيار أمين السر المختص قبل إرسال الإخطار.');
-                    return;
-                }
-                if(window.currentUser?.role !== 'أمين سر') {
-                    c.secretaryName = finalSec;
-                }
-            }
 
             let cleanPhone = ctx.targetPhone.replace(/[^0-9]/g, ''); if (cleanPhone.startsWith('01')) cleanPhone = '2' + cleanPhone;
             
@@ -1691,7 +1435,7 @@
         }
 
         window.backupDB = function() {
-            if(window.currentUser.role !== 'مدير نظام') return;
+            if(window.currentUser?.role !== 'مدير نظام') return;
             const data = JSON.stringify(window.db);
             const blob = new Blob([data], {type: 'application/json'});
             const url = URL.createObjectURL(blob);
@@ -1700,14 +1444,14 @@
         }
         
         window.restoreDB = function(e) {
-            if(window.currentUser.role !== 'مدير نظام') return;
+            if(window.currentUser?.role !== 'مدير نظام') return;
             if(!confirm("تحذير خطير: استعادة النسخة الاحتياطية ستمسح كافة البيانات الحالية. هل أنت متأكد؟")) return;
             const file = e.target.files[0]; if(!file) return;
             const reader = new FileReader();
             reader.onload = function(evt) {
                 try {
                     const importedData = JSON.parse(evt.target.result);
-                    if(importedData && importedData.users) {
+                    if(importedData && Array.isArray(importedData.users)) {
                         window.db = importedData; window.saveDB();
                         window.logSystemActivity('استعادة بيانات', 'استعادة قاعدة البيانات بواسطة المدير', window.currentUser.fullName, window.currentUser.role);
                         alert("تمت استعادة البيانات بنجاح. سيتم إعادة تحميل النظام.");
@@ -1726,8 +1470,8 @@
             const usr = document.getElementById('dashUser').value;
             
             let cFilter = window.db.cases || [];
-            if(fDate) cFilter = cFilter.filter(c => { const parts = c.dateStr.split('/'); return new Date(`${parts[2]}-${parts[1]}-${parts[0]}`) >= new Date(fDate); });
-            if(tDate) cFilter = cFilter.filter(c => { const parts = c.dateStr.split('/'); return new Date(`${parts[2]}-${parts[1]}-${parts[0]}`) <= new Date(tDate + 'T23:59:59'); });
+            if(fDate) cFilter = cFilter.filter(c => { const parts = (c.dateStr || '').split('/'); if (parts.length !== 3) return false; return new Date(`${parts[2]}-${parts[1]}-${parts[0]}`) >= new Date(fDate); });
+            if(tDate) cFilter = cFilter.filter(c => { const parts = (c.dateStr || '').split('/'); if (parts.length !== 3) return false; return new Date(`${parts[2]}-${parts[1]}-${parts[0]}`) <= new Date(tDate + 'T23:59:59'); });
             if(usr) cFilter = cFilter.filter(c => c.creator === usr);
 
             document.getElementById('dashTotalCases').innerText = cFilter.length;
@@ -1803,7 +1547,7 @@
                 <tr class="hover:bg-slate-800/60 ${a.isHidden ? 'opacity-50' : ''}">
                     <td class="p-3 font-mono text-[10px] text-slate-400">${a.cairoTime}</td>
                     <td class="p-3 text-amber-400">${a.userFullName}</td>
-                    <td class="p-3">${a.isHidden ? `<span class="text-rose-400 line-through">${a.type}: ${a.details}</span><br><span class="text-[9px] text-slate-500">تم الإخفاء بواسطة: ${a.hiddenByFullName}</span>` : `${a.type}: ${a.details}`}</td>
+                    <td class="p-3">${a.isHidden ? `<span class="text-rose-400 line-through">${a.type}: ${a.details}</span><br><span class="text-[9px] text-slate-500">تم الإخفاء بواسطة: ${a.hiddenByFullName || ''}</span>` : `${a.type}: ${a.details}`}</td>
                     <td class="p-3 text-center font-mono text-emerald-400 text-xs">${a.ip || 'غير متوفر'}</td>
                     <td class="p-3 text-center">
                         <button onclick="toggleActivityVisibility('${a.id}')" class="${a.isHidden ? 'text-emerald-400' : 'text-slate-500'} hover:text-white transition"><i class="fa-solid ${a.isHidden ? 'fa-eye' : 'fa-eye-slash'}"></i></button>
@@ -1823,15 +1567,15 @@
             
             if(cases.length === 0) { tb.innerHTML = '<tr><td colspan="5" class="p-6 text-center text-slate-500">الأرشيف فارغ</td></tr>'; return; }
             tb.innerHTML = cases.map(c => {
-                const claimantsList = window.extractPartyList(c, 'claimants', 'claimant', 'claimantPhone');
-                const defsList = window.extractPartyList(c, 'defendants', 'defendant', 'defendantPhone');
+                let claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
+                let defsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
                 
                 return `
                 <tr class="hover:bg-slate-800/60">
                     <td class="p-3 font-bold text-amber-400 font-mono">${c.caseNum}</td>
                     <td class="p-3">${claimantsList.length > 0 ? claimantsList[0].name : 'غير متوفر'} / ${defsList.length > 0 ? defsList[0].name : 'غير متوفر'}</td>
                     <td class="p-3 font-mono text-slate-400">${c.dateStr}</td>
-                    <td class="p-3 text-xs text-rose-400">حُذفت بواسطة: <b>${c.deletedBy}</b><br><span class="text-[9px] text-slate-500">${c.deletedAt}</span></td>
+                    <td class="p-3 text-xs text-rose-400">حُذفت بواسطة: <b>${c.deletedBy || 'غير معروف'}</b><br><span class="text-[9px] text-slate-500">${c.deletedAt || ''}</span></td>
                     <td class="p-3 text-center">
                         ${canDeleteForever ? `<button onclick="permanentDeleteCase('${c.id}')" class="bg-rose-700 hover:bg-rose-600 text-white px-2 py-1 rounded text-xs shadow"><i class="fa-solid fa-trash-can"></i> حذف نهائي</button>` : '-'}
                     </td>
@@ -1895,7 +1639,7 @@
             if(!confirm('هل أنت متأكد من حذف هذا الحساب نهائياً؟')) return;
             const u = window.db.users.find(x => x.id === id);
             window.db.users = window.db.users.filter(x => x.id !== id);
-            window.logSystemActivity('حذف حساب', `حذف حساب المستخدم: ${u.fullName}`, window.currentUser.fullName, window.currentUser.role);
+            window.logSystemActivity('حذف حساب', `حذف حساب المستخدم: ${u?.fullName || id}`, window.currentUser.fullName, window.currentUser.role);
             window.saveDB(); window.renderUsersTable();
         }
         
@@ -1904,6 +1648,7 @@
             document.getElementById('uUser').value = id ? window.db.users.find(x=>x.id===id).username : ''; 
             document.getElementById('uUser').disabled = !!id;
             document.getElementById('userModalTitle').innerText = id ? 'تعديل بيانات الحساب' : 'إضافة حساب جديد';
+            document.getElementById('uPass').value = '';
             
             if(id) { 
                 const u = window.db.users.find(x=>x.id===id); 
@@ -1919,18 +1664,21 @@
         
         window.saveUser = async function(e) {
             e.preventDefault(); const id = document.getElementById('uId').value;
-            let pass = document.getElementById('uPass').value; if(pass) pass = await window.hashPassword(pass);
-            const emailInput = document.getElementById('uEmail').value ? document.getElementById('uEmail').value + '@eecourts.gov.eg' : '';
+            let pass = document.getElementById('uPass').value;
+            if(!id && !pass) { alert('يجب إدخال كلمة مرور للحساب الجديد.'); return; }
+            if(pass) pass = await window.hashPassword(pass);
+            const emailRaw = document.getElementById('uEmail').value.trim();
+            const emailInput = emailRaw ? emailRaw + '@eecourts.gov.eg' : '';
             
             if(id) { 
                 const u = window.db.users.find(x=>x.id===id); 
-                u.fullName = document.getElementById('uName').value; 
+                u.fullName = document.getElementById('uName').value.trim(); 
                 u.role = document.getElementById('uRole').value; 
                 u.email = emailInput;
                 if(pass) u.password = pass; 
             } 
             else { 
-                window.db.users.push({id:'usr_'+Date.now(), username:document.getElementById('uUser').value, fullName:document.getElementById('uName').value, email:emailInput, password:pass, role:document.getElementById('uRole').value, points:0, createdAt: new Date().toISOString()}); 
+                window.db.users.push({id:'usr_'+Date.now(), username:document.getElementById('uUser').value.trim(), fullName:document.getElementById('uName').value.trim(), email:emailInput, password:pass, role:document.getElementById('uRole').value, points:0, createdAt: new Date().toISOString()}); 
             }
             window.saveDB(); window.closeModal('userModal'); window.renderUsersTable(); window.populateDropdowns();
         }
@@ -1953,8 +1701,6 @@
         window.renderRepsTable = function() {
             const tb = document.getElementById('repsTbody'); const reps = window.db.representatives || [];
             const isAdminOrManager = window.currentUser.role === 'مدير نظام' || window.currentUser.role === 'مدير إدارة';
-            const exportBtn = document.getElementById('exportRepsBtn');
-            if(exportBtn) exportBtn.classList.toggle('hidden', window.currentUser.role === 'أمين سر');
             
             if(reps.length === 0) tb.innerHTML = '<tr><td colspan="5" class="p-4 text-center">الدفتر فارغ</td></tr>';
             else tb.innerHTML = reps.map(r => `
@@ -1984,8 +1730,8 @@
             const id = document.getElementById('editRepId').value;
             const r = window.db.representatives.find(x => x.id == id);
             if(r) { 
-                r.entity = document.getElementById('editRepEntity').value; 
-                r.name = document.getElementById('editRepName').value;
+                r.entity = document.getElementById('editRepEntity').value.trim(); 
+                r.name = document.getElementById('editRepName').value.trim();
                 r.phone = window.normalizePhone(document.getElementById('editRepPhone').value); 
                 window.saveDB(); window.closeModal('editRepModal'); window.renderRepsTable(); 
             }
@@ -2004,7 +1750,7 @@
         }
         
         window.filterRepSearch = function() { 
-            const term = document.getElementById('repSearch').value.toLowerCase(); 
+            const term = (document.getElementById('repSearch').value || '').toLowerCase(); 
             const reps = window.db.representatives || [];
             
             const filtered = reps.filter(r => r.entity.toLowerCase().includes(term) || (r.name && r.name.toLowerCase().includes(term)));
@@ -2013,18 +1759,26 @@
             if(filtered.length === 0) { list.innerHTML = '<p class="text-slate-500 text-xs text-center py-2">لا يوجد ممثلين...</p>'; return; }
             
             list.innerHTML = filtered.map(r => `
-                <div onclick="selectRep('${r.entity.replace(/'/g, "\\'")}', '${r.phone}')" class="bg-slate-800 p-3 rounded cursor-pointer hover:bg-slate-700 mb-2 border border-slate-700 hover:border-amber-500 transition-all">
+                <div data-entity="${encodeURIComponent(r.entity)}" data-phone="${encodeURIComponent(r.phone)}" onclick="selectRepFromEl(this)" class="bg-slate-800 p-3 rounded cursor-pointer hover:bg-slate-700 mb-2 border border-slate-700 hover:border-amber-500 transition-all">
                     <p class="text-amber-400 font-bold text-xs">${r.entity}</p>
                     <p class="text-slate-300 text-[11px] mt-1"><i class="fa-solid fa-user-tie ml-1"></i>${r.name || 'ممثل قانوني'} <span class="mx-2 text-slate-500">|</span> <span class="font-mono text-emerald-400 font-bold">${r.phone}</span></p>
                 </div>
             `).join(''); 
         }
 
+        window.selectRepFromEl = function(el) {
+            const name = decodeURIComponent(el.dataset.entity || '');
+            const phone = decodeURIComponent(el.dataset.phone || '');
+            window.selectRep(name, phone);
+        }
+
         window.selectRep = function(name, phone) { 
             const type = window.activeRepTarget.type; 
             const idx = window.activeRepTarget.index;
-            document.getElementById(`${type}Name_${idx}`).value = name;
-            document.getElementById(`${type}Phone_${idx}`).value = phone;
+            const nameEl = document.getElementById(`${type}Name_${idx}`);
+            const phoneEl = document.getElementById(`${type}Phone_${idx}`);
+            if(nameEl) nameEl.value = name;
+            if(phoneEl) phoneEl.value = phone;
             window.closeModal('repModal'); 
         }
     </script>
