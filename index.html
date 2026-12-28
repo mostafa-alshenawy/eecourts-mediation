@@ -2602,19 +2602,34 @@
             window.savePaths({ users: window.db.users }); window.closeModal('userModal'); window.renderUsersTable(); window.populateDropdowns();
         }
 
-        window.handleAddManualRep = function(e) {
+        window.handleAddManualRep = async function(e) {
             e.preventDefault();
-            const entity = document.getElementById('manualRepEntity').value.trim();
-            const name = document.getElementById('manualRepName').value.trim() || 'ممثل قانوني';
-            const phone = window.normalizePhone(document.getElementById('manualRepPhone').value);
-            if(!entity || !phone) return;
-            if(!window.db.representatives) window.db.representatives = [];
-            window.db.representatives.unshift({ id: 'rep_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), entity, name, phone, creator: window.currentUser.fullName });
-            window.logActivity('إضافة ممثل يدوياً', `إضافة جهة ${entity} (${phone})`);
-            window.savePaths({ representatives: window.db.representatives });
-            e.target.reset();
-            document.getElementById('manualRepName').value = 'ممثل قانوني';
-            window.renderRepsTable();
+            const entityEl = document.getElementById('manualRepEntity');
+            const nameEl = document.getElementById('manualRepName');
+            const phoneEl = document.getElementById('manualRepPhone');
+
+            const entity = (entityEl?.value || '').trim();
+            const name = (nameEl?.value || '').trim() || 'ممثل قانوني';
+            const phone = window.normalizePhone(phoneEl?.value || '');
+            if(!entity || !phone) {
+                window.showToast('يرجى إدخال اسم الجهة ورقم الهاتف بشكل صحيح.', 'error');
+                return;
+            }
+            if(!Array.isArray(window.db.representatives)) window.db.representatives = [];
+            const nextReps = [{ id: 'rep_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), entity, name, phone, creator: window.currentUser?.fullName || 'مستخدم' }, ...window.db.representatives];
+            window.db.representatives = nextReps;
+
+            try {
+                await update(dbRef, { representatives: nextReps });
+                window.logActivity('إضافة ممثل يدوياً', `إضافة جهة ${entity} (${phone})`);
+                e.target.reset();
+                if (nameEl) nameEl.value = 'ممثل قانوني';
+                window.renderRepsTable();
+                window.showToast('تم حفظ الممثل في الدفتر بنجاح.', 'success');
+            } catch (err) {
+                console.error('Manual rep save error:', err);
+                window.showToast('تعذر حفظ الممثل في قاعدة البيانات، تحقق من الاتصال أو الصلاحيات.', 'error');
+            }
         }
 
         window.getFilteredReps = function() {
