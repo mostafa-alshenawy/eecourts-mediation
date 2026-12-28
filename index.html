@@ -28,7 +28,7 @@
         @media print { .no-print { display: none !important; } body { background: white; color: black; } }
     </style>
 </head>
-<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col selection:bg-amber-500 selection:text-slate-900" oncontextmenu="return false;">
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col selection:bg-amber-500 selection:text-slate-900">
 
     <div id="loadingScreen" class="min-h-screen flex flex-col items-center justify-center bg-slate-950 z-50">
         <i class="fa-solid fa-scale-balanced text-amber-500 text-6xl mb-4 animate-bounce"></i>
@@ -36,10 +36,11 @@
     </div>
 
     <div id="app" class="hidden flex-grow flex flex-col"></div>
+    <div id="toastContainer" class="fixed bottom-5 left-5 z-[100] space-y-2 pointer-events-none"></div>
 
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/10.5.2/firebase-app.js";
-        import { getDatabase, ref, onValue, set } from "https://www.gstatic.com/firebasejs/10.5.2/firebase-database.js";
+        import { getDatabase, ref, onValue, set, update } from "https://www.gstatic.com/firebasejs/10.5.2/firebase-database.js";
 
         const firebaseConfig = {
             apiKey: "AIzaSyAQW6GgoM1DWENB70MDxPhTMbansoZ3V4s",
@@ -55,17 +56,25 @@
         const database = getDatabase(app);
         const dbRef = ref(database, 'ECON_COURT_DB'); 
 
+        const MANAGER_ROLES = ['مدير الهيئة', 'مدير إدارة'];
+        const MAX_ACTIVITIES = 500;
+
         window.activeTab = 'cases';
+        window.activeSessionFilter = 'ALL';
         window.currentUser = null;
         window.activeWhatsappContext = null;
-        window.activeRepTarget = { type: null, index: null };
+        window.activeBulkWAContext = null;
+        window.activeRepTarget = { type: null, index: null, bulkCaseId: null, bulkRole: null, bulkPartyIdx: null, phoneOnly: false };
         window.pendingExcelFiles = [];
         window.pendingBulkCases = [];
         window.missingCaseNumbersQueue = [];
         window.missingEntityPhones = [];
+        window.pendingDuplicateCase = null;
+        window.selectedCaseIds = new Set();
         window.claimantCount = 1;
         window.defendantCount = 1;
         window.lastFocusedTemplate = 'adminMsgDefendant';
+        window.pendingRemoteRender = false;
         
         window.clientIP = 'جاري التحقق...';
         fetch('https://api64.ipify.org?format=json')
@@ -86,6 +95,41 @@
             catch(e) { return cipher; }
         }
 
+        window.escapeHTML = function(val) {
+            return String(val ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        window.csvSafe = function(val) {
+            let s = String(val ?? '');
+            if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+            return `"${s.replace(/"/g, '""')}"`;
+        }
+
+        window.showToast = function(msg, tone = 'info') {
+            const box = document.getElementById('toastContainer');
+            if (!box) return;
+            const colors = {
+                info: 'bg-slate-900 border-amber-500/40 text-amber-300',
+                success: 'bg-slate-900 border-emerald-500/40 text-emerald-300',
+                error: 'bg-slate-900 border-rose-500/40 text-rose-300'
+            };
+            const el = document.createElement('div');
+            el.className = `border rounded-lg px-4 py-2.5 text-xs font-bold shadow-xl ${colors[tone] || colors.info}`;
+            el.textContent = msg;
+            box.appendChild(el);
+            setTimeout(() => el.remove(), 3500);
+        }
+
+        window.isAnyModalOpen = function() {
+            const modals = document.querySelectorAll('#modalsContainer > div');
+            return Array.from(modals).some(m => !m.classList.contains('hidden'));
+        }
+
         window.hashPassword = async function(msg) {
             const msgBuffer = new TextEncoder().encode(msg);
             const hashBuffer = await crypto.subtle.digest('SHA-256', msgBuffer);
@@ -93,11 +137,16 @@
             return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
         };
 
+        const defaultBulkDefendantTemplate = `تهدي إدارةُ الوساطة والتحكيم بمحكمة القاهرة الاقتصادية إلى السيد/ المدعى عليه ([اسم الطرف]) خالصَ التحية والتقدير،\nنحيطكم علمًا بأنه قد تحددت جلسات للوساطة بتاريخ ([الجلسة]) في الدعاوى التالية:\n\n[قائمة الدعاوى]\n\nنرجو التكرم بالحضور في المواعيد المحددة، مع خالص التمنيات بالتوصل إلى تسوية ودية.\nموقع المحكمة: [رابط المحكمة]`;
+        const defaultBulkClaimantTemplate = `تهدي إدارةُ الوساطة والتحكيم بمحكمة القاهرة الاقتصادية إلى السيد/ المدعي ([اسم الطرف]) خالصَ التحية والتقدير،\nنحيطكم علمًا بأنه قد تحددت جلسات للوساطة بتاريخ ([الجلسة]) في الدعاوى التالية:\n\n[قائمة الدعاوى]\n\nنرجو التكرم بالحضور في المواعيد المحددة، مع خالص التمنيات بالتوصل إلى تسوية ودية.\nموقع المحكمة: [رابط المحكمة]`;
+
         const defaultDB = {
-            users: [{ id: 'usr_admin', username: 'admin', password: 'Admin123', fullName: 'مدير النظام', role: 'مدير نظام', email: 'admin@eecourts.gov.eg', phone: '01000000000', points: 0, createdAt: new Date().toISOString() }],
-            cases: [], deletedCases: [], representatives: [], schedules: [], activities: [],
+            users: [{ id: 'usr_admin', username: 'admin', password: '', fullName: 'مدير النظام', role: 'مدير نظام', email: 'admin@eecourts.gov.eg', phone: '01000000000', points: 0, createdAt: new Date().toISOString() }],
+            cases: [], deletedCases: [], duplicateReviews: [], representatives: [], schedules: [], activities: [],
             msg1DefendantTemplate: `السيد/ [اسم المدعى عليه] المحترم،\nتهدي إدارةُ الوساطة والتحكيم بمحكمة القاهرة الاقتصادية إلى سيادتكم خالصَ التحية والتقدير،\nنحيطكم علمًا بأنه قد تحدد موعد جلسة للوساطة في النزاع القائم بينكم وبين السيد/ [اسم المدعي] في الدعوى (رقم [رقم الدعوى] اقتصادي القاهرة)، وذلك يوم [اليوم] الموافق [التاريخ] في تمام الساعة [الساعة]، بهدف بذل مساعي الصلح بين الطرفين.\n\nأمين السر المختص: [اسم أمين السر]\nنرجو التكرم بالحضور في الموعد المحدد، مع خالص التمنيات بالتوصل إلى تسوية ودية.\nوتفضلوا بقبول فائق الاحترام والتقدير.`,
             msg1ClaimantTemplate: `السيد/ [اسم المدعي] المحترم،\nتهدي إدارةُ الوساطة والتحكيم بمحكمة القاهرة الاقتصادية إلى سيادتكم خالصَ التحية والتقدير،\nنحيطكم علمًا بأنه قد تحدد موعد جلسة للوساطة في النزاع القائم بينكم وبين السيد/ [اسم المدعى عليه] في الدعوى (رقم [رقم الدعوى] اقتصادي القاهرة)، وذلك يوم [اليوم] الموافق [التاريخ] في تمام الساعة [الساعة]، بهدف بذل مساعي الصلح بين الطرفين.\n\nأمين السر المختص: [اسم أمين السر]\nنرجو التكرم بالحضور في الموعد المحدد، مع خالص التمنيات بالتوصل إلى تسوية ودية.\nوتفضلوا بقبول فائق الاحترام والتقدير.`,
+            msgBulkDefendantTemplate: defaultBulkDefendantTemplate,
+            msgBulkClaimantTemplate: defaultBulkClaimantTemplate,
             msg2Template: `هيئة التحضير والوساطة بالمحاكم الاقتصادية\n*طريقك لحل نزاعك وديًا*\n\nالرجاء الاطلاع على المزايا والإجراءات للوصول لأفضل تسوية تحفظ حقوقك.`
         };
 
@@ -110,11 +159,14 @@
             if(!Array.isArray(window.db.users)) window.db.users = structuredClone(defaultDB.users);
             if(!Array.isArray(window.db.cases)) window.db.cases = [];
             if(!Array.isArray(window.db.deletedCases)) window.db.deletedCases = [];
+            if(!Array.isArray(window.db.duplicateReviews)) window.db.duplicateReviews = [];
             if(!Array.isArray(window.db.representatives)) window.db.representatives = [];
             if(!Array.isArray(window.db.schedules)) window.db.schedules = [];
             if(!Array.isArray(window.db.activities)) window.db.activities = [];
             if(!window.db.msg1DefendantTemplate) window.db.msg1DefendantTemplate = defaultDB.msg1DefendantTemplate;
             if(!window.db.msg1ClaimantTemplate) window.db.msg1ClaimantTemplate = defaultDB.msg1ClaimantTemplate;
+            if(!window.db.msgBulkDefendantTemplate) window.db.msgBulkDefendantTemplate = defaultDB.msgBulkDefendantTemplate;
+            if(!window.db.msgBulkClaimantTemplate) window.db.msgBulkClaimantTemplate = defaultDB.msgBulkClaimantTemplate;
             if(!window.db.msg2Template) window.db.msg2Template = defaultDB.msg2Template;
 
             if(!isDBLoaded) {
@@ -125,22 +177,42 @@
             } else {
                 if(window.currentUser && window.activeTab) {
                     const foundUser = window.db.users.find(u => u.id === window.currentUser.id);
-                    if(foundUser) { window.currentUser = foundUser; window.updateUserPointsDisplay(); }
+                    if(foundUser) {
+                        window.currentUser = foundUser;
+                        document.getElementById('navUserRole').innerText = window.currentUser.role;
+                        window.updateUserPointsDisplay();
+                    }
+                    window.updateDuplicatesBadge();
                     const activeTag = document.activeElement?.tagName;
-                    if(window.activeTab !== 'caseDetails' && activeTag !== 'INPUT' && activeTag !== 'TEXTAREA') {
-                        window.switchTab(window.activeTab);
+                    const isEditing = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT' || window.isAnyModalOpen();
+                    if(!isEditing) {
+                        window.pendingRemoteRender = false;
+                        if (window.activeTab === 'caseDetails' && window.currentDetailCaseId) {
+                            const stillExists = (window.db.cases || []).some(c => c.id === window.currentDetailCaseId && window.canUserViewCase(c, window.currentUser));
+                            if (stillExists) window.openCaseDetails(window.currentDetailCaseId);
+                            else window.switchTab('cases');
+                        } else {
+                            window.switchTab(window.activeTab);
+                        }
+                    } else {
+                        window.pendingRemoteRender = true;
                     }
                 }
             }
         });
 
         window.saveDB = function() { if (window.db) set(dbRef, window.db); };
+        window.savePaths = function(patchMap) {
+            if (!window.db || !patchMap || typeof patchMap !== 'object') return;
+            update(dbRef, patchMap).catch(() => window.saveDB());
+        };
+
         window.getDeviceId = function() { let id = localStorage.getItem('WA_SYS_DEV_ID'); if(!id) { id = 'DEV-' + Math.random().toString(36).substr(2, 9).toUpperCase(); localStorage.setItem('WA_SYS_DEV_ID', id); } return id; }
         window.formatDateDDMMYYYY = function(dateString) { if (!dateString) return ''; const parts = dateString.split('-'); if(parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`; return dateString; }
         window.parseDDMMYYYYToISO = function(ddmmyyyy) {
             if(!ddmmyyyy) return '';
-            const parts = ddmmyyyy.split('/');
-            if(parts.length === 3) return `${parts[2]}-${parts[1].padStart(2,'0')}-${parts[0].padStart(2,'0')}`;
+            const parts = window.toLatinDigits(ddmmyyyy).trim().split('/');
+            if(parts.length === 3) return `${parts[2].padStart(4,'0')}-${parts[1].padStart(2,'0')}-${parts[0].padStart(2,'0')}`;
             return '';
         }
         window.updateSystemClock = function() {
@@ -166,11 +238,71 @@
             return String(str || '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
         }
 
+        window.normalizeCaseKey = function(caseNum) {
+            return window.toLatinDigits(caseNum || '')
+                .toLowerCase()
+                .replace(/لسن[ةه]/g, ' ')
+                .replace(/رقم/g, ' ')
+                .replace(/[^0-9a-z\u0621-\u064a]+/g, '')
+                .trim();
+        }
+
         window.formatCaseNumberDisplay = function(num, year) {
             const cleanNum = window.toLatinDigits(num).trim();
             const cleanYear = window.toLatinDigits(year).replace(/\s+/g, '').trim();
             if (cleanNum && cleanYear) return `${cleanNum} لسنة ${cleanYear}`;
             return cleanNum || cleanYear || '';
+        }
+
+        window.getCaseParties = function(c) {
+            const claimants = c.claimants
+                ? c.claimants.map(cl => ({ name: window.decrypt(cl.name), phone: window.decrypt(cl.phone) }))
+                : (c.claimant ? [{ name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone) }] : []);
+            const defendants = c.defendants
+                ? c.defendants.map(d => ({ name: window.decrypt(d.name), phone: window.decrypt(d.phone) }))
+                : (c.defendant ? [{ name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone) }] : []);
+            return { claimants, defendants };
+        }
+
+        window.getCaseSessionDates = function(c) {
+            const set = new Set();
+            if (Array.isArray(c.sessionDates)) c.sessionDates.forEach(d => { if(d) set.add(String(d).trim()); });
+            if (c.dateStr) set.add(String(c.dateStr).trim());
+            return Array.from(set);
+        }
+
+        window.isManagerRole = function(role) {
+            return MANAGER_ROLES.includes(role);
+        }
+
+        window.isAdminOrManager = function(user = window.currentUser) {
+            return Boolean(user && (user.role === 'مدير نظام' || window.isManagerRole(user.role)));
+        }
+
+        window.canUserViewCase = function(c, user = window.currentUser) {
+            if (!user || !c) return false;
+            if (window.isAdminOrManager(user)) return true;
+
+            if (user.role === 'أمين سر') {
+                return c.creator === user.fullName;
+            }
+
+            if (user.role === 'قاضي تحضير') {
+                if (c.creator === user.fullName) return true;
+                const schedules = window.db?.schedules || [];
+                const judgeSchedules = schedules.filter(s => s.judge === user.fullName);
+                if (!judgeSchedules.length) return false;
+
+                const sessionDates = window.getCaseSessionDates(c);
+                return sessionDates.some(dStr => {
+                    const iso = window.parseDDMMYYYYToISO(dStr);
+                    const dayName = iso ? window.getDayNameFromDate(iso) : '';
+                    if (!dayName) return false;
+                    return judgeSchedules.some(s => s.day === dayName && s.sec === c.secretaryName && c.creator === s.sec);
+                });
+            }
+
+            return c.creator === user.fullName;
         }
 
         window.isPastDate = function(dateString) {
@@ -201,23 +333,32 @@
             return s;
         }
 
-        window.logSystemActivity = function(type, details, userFull = 'مجهول', role = 'غير مصرح') {
+        window.pushActivityRecord = function(rec) {
             if(!window.db.activities) window.db.activities = [];
-            window.db.activities.unshift({ id: 'act_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), timestamp: new Date().toISOString(), cairoTime: window.getCairoDateTimeString(), userId: 'SYSTEM', username: 'system', userFullName: userFull, userRole: role, type: type, details: details, deviceId: window.getDeviceId(), ip: window.clientIP, isHidden: false });
-            window.saveDB();
+            window.db.activities.unshift(rec);
+            if(window.db.activities.length > MAX_ACTIVITIES) window.db.activities.length = MAX_ACTIVITIES;
+            window.savePaths({ activities: window.db.activities });
+        }
+
+        window.logSystemActivity = function(type, details, userFull = 'مجهول', role = 'غير مصرح') {
+            window.pushActivityRecord({ id: 'act_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), timestamp: new Date().toISOString(), cairoTime: window.getCairoDateTimeString(), userId: 'SYSTEM', username: 'system', userFullName: userFull, userRole: role, type: type, details: details, deviceId: window.getDeviceId(), ip: window.clientIP, isHidden: false });
         }
 
         window.logActivity = function(type, details) {
             if (!window.currentUser) return;
-            if(!window.db.activities) window.db.activities = [];
-            window.db.activities.unshift({ id: 'act_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), timestamp: new Date().toISOString(), cairoTime: window.getCairoDateTimeString(), userId: window.currentUser.id, username: window.currentUser.username, userFullName: window.currentUser.fullName, userRole: window.currentUser.role, type: type, details: details, deviceId: window.getDeviceId(), ip: window.clientIP, isHidden: false, hiddenByFullName: null });
-            window.saveDB();
+            window.pushActivityRecord({ id: 'act_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), timestamp: new Date().toISOString(), cairoTime: window.getCairoDateTimeString(), userId: window.currentUser.id, username: window.currentUser.username, userFullName: window.currentUser.fullName, userRole: window.currentUser.role, type: type, details: details, deviceId: window.getDeviceId(), ip: window.clientIP, isHidden: false, hiddenByFullName: null });
         }
 
-        window.addPoints = function(points) {
+        window.addPoints = function(points, shouldSave = true) {
             if (!window.currentUser || window.currentUser.role === 'مدير نظام') return; 
-            const u = window.db.users.find(x => x.id === window.currentUser.id);
-            if (u) { u.points = (u.points || 0) + points; window.currentUser.points = u.points; window.saveDB(); window.updateUserPointsDisplay(); }
+            const uIdx = window.db.users.findIndex(x => x.id === window.currentUser.id);
+            if (uIdx > -1) {
+                const u = window.db.users[uIdx];
+                u.points = Number(((u.points || 0) + points).toFixed(2));
+                window.currentUser.points = u.points;
+                if (shouldSave) window.savePaths({ [`users/${uIdx}/points`]: u.points });
+                window.updateUserPointsDisplay();
+            }
         }
 
         window.updateUserPointsDisplay = function() {
@@ -225,6 +366,14 @@
             if (ptsElem && window.currentUser) {
                 ptsElem.innerText = window.currentUser.role === 'مدير نظام' ? `مدير نظام` : `🏅 النقاط: ${window.currentUser.points || 0}`;
             }
+        }
+
+        window.updateDuplicatesBadge = function() {
+            const badge = document.getElementById('duplicatesCountBadge');
+            if (!badge) return;
+            const pending = (window.db?.duplicateReviews || []).filter(r => r.status === 'pending').length;
+            badge.textContent = pending;
+            badge.classList.toggle('hidden', pending === 0);
         }
         
         window.togglePass = function(id) { const el = document.getElementById(id); el.type = el.type === 'password' ? 'text' : 'password'; }
@@ -236,45 +385,80 @@
                 const cleanName = name.trim();
                 const exists = window.db.representatives.find(r => r.entity.trim() === cleanName);
                 if(!exists) {
-                    window.db.representatives.push({ id: Date.now() + Math.random(), entity: cleanName, name: repName || 'ممثل قانوني', phone: phone, creator: creatorName });
+                    window.db.representatives.push({ id: 'rep_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), entity: cleanName, name: repName || 'ممثل قانوني', phone: phone, creator: creatorName });
                 } else if(!exists.phone && phone) {
                     exists.phone = phone;
                 }
             }
         }
 
-        window.exportData = function(type) {
+        window.exportCasesData = function(type) {
+            const visibleCases = window.getFilteredCasesForExport();
             if(type === 'excel') {
                 let csv = '\ufeffرقم الدعوى,المدعين,أرقام هواتف المدعين,المدعى عليهم,أرقام هواتف المدعى عليهم,أمين السر,تاريخ الجلسة,وقت الجلسة,مدخل البيانات\n';
-                (window.db.cases || []).forEach(c => {
-                    let claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
-                    let clNames = claimantsList.map(cl => cl.name).join(' - ');
-                    let clPhones = claimantsList.map(cl => cl.phone).join(' - ');
-                    
-                    let defsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
-                    let defNames = defsList.map(d => d.name).join(' - ');
-                    let defPhones = defsList.map(d => d.phone).join(' - ');
+                visibleCases.forEach(c => {
+                    const { claimants, defendants } = window.getCaseParties(c);
+                    const clNames = claimants.map(cl => cl.name).join(' - ');
+                    const clPhones = claimants.map(cl => cl.phone).join(' - ');
+                    const defNames = defendants.map(d => d.name).join(' - ');
+                    const defPhones = defendants.map(d => d.phone).join(' - ');
 
-                    csv += `"${c.caseNum}","${clNames}","${clPhones}","${defNames}","${defPhones}","${c.secretaryName}","${c.dateStr}","${c.timeStr}","${c.creator}"\n`;
+                    csv += [
+                        window.csvSafe(c.caseNum),
+                        window.csvSafe(clNames),
+                        window.csvSafe(clPhones),
+                        window.csvSafe(defNames),
+                        window.csvSafe(defPhones),
+                        window.csvSafe(c.secretaryName),
+                        window.csvSafe(c.dateStr),
+                        window.csvSafe(c.timeStr),
+                        window.csvSafe(c.creator)
+                    ].join(',') + '\n';
                 });
-                let blob = new Blob([csv], {type: 'text/csv;charset=utf-8;'});
-                let a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `سجل_قضايا_الوساطة_${new Date().getTime()}.csv`; a.click();
+                const blob = new Blob([csv], {type: 'text/csv;charset=utf-8;'});
+                const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `سجل_قضايا_الوساطة_${new Date().getTime()}.csv`; a.click();
             } else if(type === 'word') {
-                let html = "<html dir='rtl'><head><meta charset='utf-8'></head><body style='font-family:Arial,sans-serif;'><h2 style='text-align:center;'>سجل القضايا المجدولة - إدارة التحضير والوساطة</h2><br><table border='1' cellpadding='5' style='border-collapse:collapse;width:100%;text-align:right;'><tr><th>رقم الدعوى</th><th>المدعين</th><th>المدعى عليهم</th><th>أمين السر</th><th>تاريخ الجلسة</th></tr>";
-                (window.db.cases || []).forEach(c => {
-                    let claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
-                    let clNames = claimantsList.map(cl => cl.name).join('<br>');
-                    
-                    let defsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
-                    let defNames = defsList.map(d => d.name).join('<br>');
-                    
-                    html += `<tr><td>${c.caseNum}</td><td>${clNames}</td><td>${defNames}</td><td>${c.secretaryName}</td><td>${c.dateStr}</td></tr>`;
+                let html = "<html dir='rtl'><head><meta charset='utf-8'></head><body style='font-family:Arial,sans-serif;'><h2 style='text-align:center;'>سجل القضايا المجدولة - هيئة التحضير والوساطة</h2><br><table border='1' cellpadding='5' style='border-collapse:collapse;width:100%;text-align:right;'><tr><th>رقم الدعوى</th><th>المدعين</th><th>المدعى عليهم</th><th>أمين السر</th><th>تاريخ الجلسة</th><th>مدخل البيانات</th></tr>";
+                visibleCases.forEach(c => {
+                    const { claimants, defendants } = window.getCaseParties(c);
+                    const clNames = claimants.map(cl => window.escapeHTML(cl.name)).join('<br>');
+                    const defNames = defendants.map(d => window.escapeHTML(d.name)).join('<br>');
+                    html += `<tr><td>${window.escapeHTML(c.caseNum)}</td><td>${clNames}</td><td>${defNames}</td><td>${window.escapeHTML(c.secretaryName)}</td><td>${window.escapeHTML(c.dateStr)}</td><td>${window.escapeHTML(c.creator)}</td></tr>`;
                 });
                 html += `</table><br><p style='text-align:center;font-size:12px;'>جميع الحقوق محفوظة لهيئة التحضير والوساطة بمحكمة القاهرة الاقتصادية &copy; ${new Date().getFullYear()}</p></body></html>`;
-                let blob = new Blob(['\ufeff', html], {type: 'application/msword'});
-                let a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `تقرير_قضايا_الوساطة_${new Date().getTime()}.doc`; a.click();
+                const blob = new Blob(['\ufeff', html], {type: 'application/msword'});
+                const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `تقرير_قضايا_الوساطة_${new Date().getTime()}.doc`; a.click();
             }
-            window.logActivity('تصدير بيانات', `تصدير بيانات القضايا بصيغة ${type}`);
+            window.logActivity('تصدير سجل القضايا', `تصدير ${visibleCases.length} قضية بصيغة ${type}`);
+        }
+
+        window.exportRepsData = function(type) {
+            if (!window.isAdminOrManager()) {
+                window.showToast('تصدير سجل الممثلين متاح لمدير النظام ومدير الهيئة حصرياً.', 'error');
+                return;
+            }
+            const reps = window.getFilteredReps();
+            if (type === 'excel') {
+                let csv = '\ufeffالجهة,الممثل القانوني,رقم الهاتف,أُضيفت بواسطة\n';
+                reps.forEach(r => {
+                    csv += [window.csvSafe(r.entity), window.csvSafe(r.name || 'ممثل قانوني'), window.csvSafe(r.phone), window.csvSafe(r.creator || 'مجهول')].join(',') + '\n';
+                });
+                const blob = new Blob([csv], {type: 'text/csv;charset=utf-8;'});
+                const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `سجل_الممثلين_${new Date().getTime()}.csv`; a.click();
+            } else if (type === 'word') {
+                let html = "<html dir='rtl'><head><meta charset='utf-8'></head><body style='font-family:Arial,sans-serif;'><h2 style='text-align:center;'>سجل الممثلين والجهات - هيئة التحضير والوساطة</h2><br><table border='1' cellpadding='5' style='border-collapse:collapse;width:100%;text-align:right;'><tr><th>الجهة</th><th>الممثل القانوني</th><th>رقم الهاتف</th><th>أُضيفت بواسطة</th></tr>";
+                reps.forEach(r => {
+                    html += `<tr><td>${window.escapeHTML(r.entity)}</td><td>${window.escapeHTML(r.name || 'ممثل قانوني')}</td><td>${window.escapeHTML(r.phone)}</td><td>${window.escapeHTML(r.creator || 'مجهول')}</td></tr>`;
+                });
+                html += `</table><br><p style='text-align:center;font-size:12px;'>جميع الحقوق محفوظة لهيئة التحضير والوساطة بمحكمة القاهرة الاقتصادية &copy; ${new Date().getFullYear()}</p></body></html>`;
+                const blob = new Blob(['\ufeff', html], {type: 'application/msword'});
+                const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `سجل_الممثلين_${new Date().getTime()}.doc`; a.click();
+            }
+            window.logActivity('تصدير الممثلين', `تصدير ${reps.length} جهة بصيغة ${type}`);
+        }
+
+        window.exportData = function(type) {
+            window.exportCasesData(type);
         }
 
         window.renderMainLayout = function() {
@@ -283,7 +467,7 @@
                 <div id="loginView" class="min-h-screen flex items-center justify-center p-4 relative overflow-hidden bg-slate-950">
                     <div class="absolute inset-0 opacity-10 bg-[radial-gradient(#c5a059_1px,transparent_1px)] [background-size:16px_16px]"></div>
                     <div class="max-w-md w-full bg-slate-900/90 border border-amber-500/30 rounded-2xl p-8 shadow-2xl backdrop-blur-md relative z-10 text-center">
-                        <img src="logo.png" alt="شعار المحكمة" class="protected-logo w-24 h-24 mx-auto mb-4 object-contain" oncontextmenu="return false;" draggable="false" onerror="this.style.display='none'">
+                        <img src="logo.png" alt="شعار المحكمة" class="protected-logo w-24 h-24 mx-auto mb-4 object-contain" draggable="false" onerror="this.style.display='none'">
                         <h1 class="text-2xl font-black text-amber-400 mb-1">جمهورية مصر العربية</h1>
                         <h2 class="text-xl font-bold text-slate-100 mb-1">وزارة العدل</h2>
                         <p class="text-amber-500/90 text-sm font-semibold">محكمة القاهرة الاقتصادية</p>
@@ -300,7 +484,7 @@
                     <header class="bg-slate-950 border-b border-amber-500/20 px-6 py-3 no-print sticky top-0 z-50 shadow-lg relative">
                         <div class="max-w-7xl mx-auto flex items-center justify-between">
                             <div class="w-1/3 flex items-center gap-3">
-                                <img src="logo.png" alt="شعار المحكمة" class="protected-logo w-10 h-10 object-contain" oncontextmenu="return false;" draggable="false" onerror="this.style.display='none'">
+                                <img src="logo.png" alt="شعار المحكمة" class="protected-logo w-10 h-10 object-contain" draggable="false" onerror="this.style.display='none'">
                                 <div><h1 class="text-base font-bold text-amber-400 leading-tight">محكمة القاهرة الاقتصادية</h1><p class="text-xs text-slate-400 mb-0.5">هيئة التحضير والوساطة</p></div>
                             </div>
                             <div class="w-1/3 flex justify-center text-center">
@@ -319,6 +503,7 @@
                     <nav class="bg-slate-900 border-b border-slate-800 px-6 py-2 shadow-md no-print">
                         <div class="max-w-7xl mx-auto flex flex-wrap gap-2 text-xs font-bold">
                             <button id="tab-cases" onclick="switchTab('cases')" class="tab-btn px-4 py-2 rounded-lg text-slate-300 transition-colors"><i class="fa-solid fa-folder-open ml-1"></i> القضايا والرسائل</button>
+                            <button id="tab-duplicates" onclick="switchTab('duplicates')" class="tab-btn px-4 py-2 rounded-lg text-amber-300 hidden transition-colors"><i class="fa-solid fa-clone ml-1"></i> مراجعة التكرار <span id="duplicatesCountBadge" class="hidden bg-rose-600 text-white text-[10px] px-1.5 py-0.5 rounded-full mr-1">0</span></button>
                             <button id="tab-dashboard" onclick="switchTab('dashboard')" class="tab-btn px-4 py-2 rounded-lg text-slate-300 transition-colors"><i class="fa-solid fa-chart-line ml-1"></i> الداش بورد</button>
                             <button id="tab-representatives" onclick="switchTab('representatives')" class="tab-btn px-4 py-2 rounded-lg text-slate-300 transition-colors"><i class="fa-solid fa-building-columns ml-1"></i> الممثلون</button>
                             <button id="tab-schedule" onclick="switchTab('schedule')" class="tab-btn px-4 py-2 rounded-lg text-slate-300 transition-colors"><i class="fa-solid fa-calendar-days ml-1"></i> جدول العمل</button>
@@ -330,6 +515,7 @@
 
                     <main class="flex-grow max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
                         <section id="view-cases"></section>
+                        <section id="view-duplicates" class="hidden"></section>
                         <section id="view-caseDetails" class="hidden"></section>
                         <section id="view-dashboard" class="hidden"></section>
                         <section id="view-representatives" class="hidden"></section>
@@ -359,9 +545,10 @@
             const hashedInput = await window.hashPassword(pass);
             const foundUser = window.db.users.find(u => u.username.toLowerCase() === user.toLowerCase());
             
-            if (foundUser && (foundUser.password === hashedInput || foundUser.password === pass)) {
+            if (foundUser && foundUser.password && (foundUser.password === hashedInput || foundUser.password === pass)) {
                 if (foundUser.password === pass) { foundUser.password = hashedInput; window.saveDB(); }
                 window.currentUser = foundUser;
+                window.selectedCaseIds.clear();
                 window.logActivity('تسجيل دخول', 'تسجيل دخول ناجح للنظام');
                 
                 document.getElementById('loginView').classList.add('hidden');
@@ -369,6 +556,7 @@
                 document.getElementById('navUserName').innerText = window.currentUser.fullName;
                 document.getElementById('navUserRole').innerText = window.currentUser.role;
                 window.updateUserPointsDisplay();
+                window.updateDuplicatesBadge();
                 window.setupPermissions(); 
                 window.switchTab('cases');
             } else {
@@ -380,6 +568,8 @@
         window.logout = function() { 
             window.logActivity('تسجيل خروج', 'تسجيل خروج من النظام'); 
             window.currentUser = null; 
+            window.currentDetailCaseId = null;
+            window.selectedCaseIds.clear();
             document.getElementById('loginUsername').value = ''; document.getElementById('loginPassword').value = '';
             document.getElementById('loginError').classList.add('hidden'); document.getElementById('appContainer').classList.add('hidden');
             document.getElementById('loginView').classList.remove('hidden'); 
@@ -388,22 +578,31 @@
         window.setupPermissions = function() {
             const role = window.currentUser.role;
             const isAdmin = role === 'مدير نظام';
-            const isManager = role === 'مدير إدارة';
-            const canEditTemplates = isAdmin || isManager;
+            const canManage = window.isAdminOrManager();
 
+            document.getElementById('tab-duplicates').classList.toggle('hidden', !canManage);
             document.getElementById('tab-dashboard').classList.toggle('hidden', role === 'أمين سر');
-            document.getElementById('tab-activity').classList.toggle('hidden', !(isAdmin || isManager));
-            document.getElementById('tab-users').classList.toggle('hidden', !canEditTemplates);
-            document.getElementById('tab-deleted').classList.toggle('hidden', !(isAdmin || isManager));
+            document.getElementById('tab-activity').classList.toggle('hidden', !canManage);
+            document.getElementById('tab-users').classList.toggle('hidden', !canManage);
+            document.getElementById('tab-deleted').classList.toggle('hidden', !canManage);
             
             const adminConfig = document.getElementById('adminConfigSection');
-            if(adminConfig) adminConfig.classList.toggle('hidden', !canEditTemplates);
+            if(adminConfig) adminConfig.classList.toggle('hidden', !canManage);
             
             const backupCard = document.getElementById('adminBackupCard');
             if(backupCard) backupCard.classList.toggle('hidden', !isAdmin);
+
+            const managerFilters = document.getElementById('managerCaseFilters');
+            if(managerFilters) managerFilters.classList.toggle('hidden', !canManage);
+
+            const bulkTransferBar = document.getElementById('bulkTransferToolbar');
+            if(bulkTransferBar) bulkTransferBar.classList.toggle('hidden', !canManage);
+
+            const repExportBtns = document.getElementById('repExportButtons');
+            if(repExportBtns) repExportBtns.classList.toggle('hidden', !canManage);
             
             const sArea = document.getElementById('scheduleFormArea'); 
-            if(sArea) sArea.classList.toggle('hidden', !(isAdmin || isManager));
+            if(sArea) sArea.classList.toggle('hidden', !canManage);
             
             const sd = document.getElementById('sessionDate'); if(sd) sd.min = new Date().toISOString().split('T')[0];
             window.populateDropdowns();
@@ -412,40 +611,42 @@
         window.populateDropdowns = function() {
             const jg = document.getElementById('schJudge'); const sc = document.getElementById('schSec');
             if(jg && sc) {
-                jg.innerHTML = window.db.users.filter(u => (u.role === 'قاضي تحضير' || u.role === 'مدير إدارة')).map(u => `<option value="${u.fullName}">${u.fullName}</option>`).join('');
-                sc.innerHTML = window.db.users.filter(u => u.role === 'أمين سر').map(u => `<option value="${u.fullName}">${u.fullName}</option>`).join('');
+                jg.innerHTML = window.db.users.filter(u => (u.role === 'قاضي تحضير' || window.isManagerRole(u.role))).map(u => `<option value="${window.escapeHTML(u.fullName)}">${window.escapeHTML(u.fullName)}</option>`).join('');
+                sc.innerHTML = window.db.users.filter(u => u.role === 'أمين سر').map(u => `<option value="${window.escapeHTML(u.fullName)}">${window.escapeHTML(u.fullName)}</option>`).join('');
             }
             const cs = document.getElementById('caseSec');
             if(cs) {
                 if (window.currentUser && window.currentUser.role === 'أمين سر') {
-                    cs.innerHTML = `<option value="${window.currentUser.fullName}">${window.currentUser.fullName}</option>`;
+                    cs.innerHTML = `<option value="${window.escapeHTML(window.currentUser.fullName)}">${window.escapeHTML(window.currentUser.fullName)}</option>`;
                     cs.disabled = true; cs.classList.add('bg-slate-950', 'text-slate-500', 'cursor-not-allowed', 'border-slate-800'); cs.classList.remove('bg-slate-800', 'text-white', 'border-slate-700');
                 } else {
-                    cs.innerHTML = window.db.users.filter(u => u.role === 'أمين سر').map(u => `<option value="${u.fullName}">${u.fullName}</option>`).join('');
+                    cs.innerHTML = window.db.users.filter(u => u.role === 'أمين سر').map(u => `<option value="${window.escapeHTML(u.fullName)}">${window.escapeHTML(u.fullName)}</option>`).join('');
                     cs.disabled = false; cs.classList.remove('bg-slate-950', 'text-slate-500', 'cursor-not-allowed', 'border-slate-800'); cs.classList.add('bg-slate-800', 'text-white', 'border-slate-700');
                 }
             }
             
-            const du = document.getElementById('dashUser'); const au = document.getElementById('actUser');
-            const usersOpts = `<option value="">الكل (بدون تصفية)</option>` + window.db.users.filter(u => u.username !== 'admin').map(u => `<option value="${u.fullName}">${u.fullName}</option>`).join('');
-            if(du) du.innerHTML = usersOpts; if(au) au.innerHTML = usersOpts;
+            const usersOpts = `<option value="">الكل (بدون تصفية)</option>` + window.db.users.filter(u => u.username !== 'admin').map(u => `<option value="${window.escapeHTML(u.fullName)}">${window.escapeHTML(u.fullName)}</option>`).join('');
+            const du = document.getElementById('dashUser'); const au = document.getElementById('actUser'); const fu = document.getElementById('filterCaseUser');
+            if(du) du.innerHTML = usersOpts; if(au) au.innerHTML = usersOpts; if(fu) fu.innerHTML = usersOpts;
         }
 
         window.switchTab = function(tabName) {
             window.activeTab = tabName;
+            if (tabName !== 'caseDetails') window.currentDetailCaseId = null;
             document.querySelectorAll('.tab-btn').forEach(btn => { btn.classList.remove('bg-amber-600', 'text-white'); btn.classList.add('text-slate-300'); });
             const activeBtn = document.getElementById('tab-' + tabName);
             if(activeBtn) {
                 if(tabName === 'deleted') activeBtn.classList.add('bg-rose-600', 'text-white');
                 else activeBtn.classList.add('bg-amber-600', 'text-white');
-                activeBtn.classList.remove('text-slate-300', 'text-rose-400');
+                activeBtn.classList.remove('text-slate-300', 'text-rose-400', 'text-amber-300');
             }
-            ['cases', 'dashboard', 'representatives', 'schedule', 'activity', 'users', 'deleted', 'caseDetails'].forEach(t => { 
+            ['cases', 'duplicates', 'dashboard', 'representatives', 'schedule', 'activity', 'users', 'deleted', 'caseDetails'].forEach(t => { 
                 const el = document.getElementById('view-' + t); if(el) el.classList.add('hidden'); 
             });
             const v = document.getElementById('view-' + tabName); if(v) v.classList.remove('hidden');
 
             if (tabName === 'cases') window.renderCasesTable();
+            if (tabName === 'duplicates') window.renderDuplicatesTable();
             if (tabName === 'dashboard') window.renderDashboard();
             if (tabName === 'representatives') window.renderRepsTable();
             if (tabName === 'schedule') window.renderScheduleTable();
@@ -524,8 +725,57 @@
                     </form>
                 </div>
                 <div class="bg-slate-900 border border-slate-800 rounded-xl p-6 shadow-xl">
-                    <div class="flex justify-between items-center mb-4"><h3 class="text-sm font-bold text-slate-200"><i class="fa-solid fa-list-check ml-1"></i> سجل القضايا</h3><input type="text" id="searchCases" onkeyup="renderCasesTable()" class="bg-slate-800 border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-64 focus:border-amber-500 outline-none transition-colors" placeholder="بحث برقم الدعوى، الأطراف، أو كود الرسالة..."></div>
-                    <div class="overflow-x-auto"><table class="w-full text-right text-xs text-slate-300"><thead class="bg-slate-950 text-amber-400"><tr><th class="p-3">الدعوى</th><th class="p-3">المدعين (م)</th><th class="p-3">المدعى عليهم (م)</th><th class="p-3">تاريخ الجلسة</th><th class="p-3 text-center">إجراءات</th></tr></thead><tbody id="casesTbody" class="divide-y divide-slate-800"></tbody></table></div>
+                    <div class="flex flex-wrap justify-between items-center gap-3 mb-3">
+                        <h3 class="text-sm font-bold text-slate-200"><i class="fa-solid fa-list-check ml-1"></i> سجل القضايا</h3>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <button onclick="exportCasesData('word')" class="bg-blue-700 hover:bg-blue-600 text-white px-3 py-1.5 rounded text-xs font-bold transition shadow"><i class="fa-solid fa-file-word ml-1"></i> تصدير Word</button>
+                            <button onclick="exportCasesData('excel')" class="bg-emerald-700 hover:bg-emerald-600 text-white px-3 py-1.5 rounded text-xs font-bold transition shadow"><i class="fa-solid fa-file-csv ml-1"></i> تصدير Excel</button>
+                            <input type="text" id="searchCases" onkeyup="renderCasesTable()" class="bg-slate-800 border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-64 focus:border-amber-500 outline-none transition-colors" placeholder="بحث برقم الدعوى، الأطراف، أو كود الرسالة...">
+                        </div>
+                    </div>
+
+                    <div id="managerCaseFilters" class="hidden bg-slate-950 border border-slate-800 rounded-lg p-3 mb-4 grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+                        <div>
+                            <label class="block text-slate-400 mb-1">تصفية بالمستخدم</label>
+                            <select id="filterCaseUser" onchange="renderCasesTable()" class="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-white outline-none"></select>
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">تاريخ الجلسة القادمة (من/بعد)</label>
+                            <input type="date" id="filterNextSessionDate" onchange="renderCasesTable()" class="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-white outline-none">
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">تصفية بأسماء الأطراف</label>
+                            <input type="text" id="filterPartyNames" onkeyup="renderCasesTable()" placeholder="اسم مدعٍ أو مدعى عليه..." class="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-white outline-none">
+                        </div>
+                        <div class="flex items-end">
+                            <button type="button" onclick="resetCaseFilters()" class="w-full bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded p-1.5 font-bold transition">إعادة ضبط الفلاتر</button>
+                        </div>
+                    </div>
+
+                    <div id="bulkTransferToolbar" class="hidden bg-indigo-950/40 border border-indigo-500/30 rounded-lg p-3 mb-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+                        <div class="text-indigo-200 font-bold">
+                            <i class="fa-solid fa-layer-group ml-1"></i> النقل المجمّع للقضايا: المحدد <span id="selectedCasesCount" class="text-amber-400 font-mono">0</span> قضية
+                        </div>
+                        <button type="button" onclick="openBulkTransferModal()" class="bg-indigo-600 hover:bg-indigo-500 text-white px-4 py-1.5 rounded font-bold shadow transition">
+                            <i class="fa-solid fa-right-left ml-1"></i> نقل القضايا المحددة
+                        </button>
+                    </div>
+
+                    <div id="sessionTabsBar" class="flex flex-wrap gap-2 mb-4 pb-3 border-b border-slate-800 text-xs"></div>
+                    <div id="sessionMultiCasePanel" class="hidden bg-slate-950 border border-amber-500/30 rounded-lg p-4 mb-4"></div>
+                    <div class="overflow-x-auto"><table class="w-full text-right text-xs text-slate-300"><thead class="bg-slate-950 text-amber-400"><tr><th class="p-3 w-10 text-center"><input type="checkbox" id="selectAllCasesChk" onchange="toggleSelectAllVisibleCases(this.checked)"></th><th class="p-3 w-12">#</th><th class="p-3">الدعوى</th><th class="p-3">المدعين (م)</th><th class="p-3">المدعى عليهم (م)</th><th class="p-3">تاريخ الجلسة</th><th class="p-3 text-center">إجراءات</th></tr></thead><tbody id="casesTbody" class="divide-y divide-slate-800"></tbody></table></div>
+                </div>
+            `;
+
+            document.getElementById('view-duplicates').innerHTML = `
+                <div class="bg-slate-900 border border-amber-500/30 rounded-xl p-6 shadow-xl">
+                    <div class="flex justify-between items-center mb-4 border-b border-slate-800 pb-3">
+                        <div>
+                            <h2 class="text-base font-bold text-amber-400"><i class="fa-solid fa-clone ml-1"></i> شاشة مراجعة القضايا المكررة</h2>
+                            <p class="text-xs text-slate-400 mt-1">خاصة بمدير الهيئة ومدير النظام — اختر الإبقاء على الإدخال القديم أو حذفه وقبول الإدخال الجديد.</p>
+                        </div>
+                    </div>
+                    <div class="overflow-x-auto"><table class="w-full text-right text-xs text-slate-300"><thead class="bg-slate-950 text-amber-400"><tr><th class="p-3">رقم الدعوى</th><th class="p-3">الإدخال القديم</th><th class="p-3">الإدخال الجديد المقترح</th><th class="p-3">مقدم الطلب</th><th class="p-3 text-center">القرار</th></tr></thead><tbody id="duplicatesTbody" class="divide-y divide-slate-800"></tbody></table></div>
                 </div>
             `;
             
@@ -535,8 +785,8 @@
                 <div class="flex justify-between items-center mb-4">
                     <h2 class="text-lg font-bold text-amber-400"><i class="fa-solid fa-chart-line ml-1"></i> لوحة الإحصائيات (الداش بورد)</h2>
                     <div class="flex gap-2">
-                        <button onclick="exportData('word')" class="bg-blue-700 hover:bg-blue-600 text-white px-3 py-1.5 rounded text-xs font-bold transition-all shadow"><i class="fa-solid fa-file-word ml-1"></i> تصدير Word</button>
-                        <button onclick="exportData('excel')" class="bg-emerald-700 hover:bg-emerald-600 text-white px-3 py-1.5 rounded text-xs font-bold transition-all shadow"><i class="fa-solid fa-file-csv ml-1"></i> تصدير Excel</button>
+                        <button onclick="exportCasesData('word')" class="bg-blue-700 hover:bg-blue-600 text-white px-3 py-1.5 rounded text-xs font-bold transition-all shadow"><i class="fa-solid fa-file-word ml-1"></i> تصدير Word</button>
+                        <button onclick="exportCasesData('excel')" class="bg-emerald-700 hover:bg-emerald-600 text-white px-3 py-1.5 rounded text-xs font-bold transition-all shadow"><i class="fa-solid fa-file-csv ml-1"></i> تصدير Excel</button>
                     </div>
                 </div>
                 <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 flex gap-4 text-xs mb-6">
@@ -565,8 +815,8 @@
                             <div><label class="block text-slate-400 mb-1">المستخدم:</label><select id="actUser" onchange="renderActivityTable()" class="bg-slate-800 border border-slate-700 rounded p-1.5 text-white outline-none"></select></div>
                         </div>
                         <div class="flex gap-2">
-                            <button onclick="exportData('word')" class="bg-blue-700 hover:bg-blue-600 text-white px-3 py-1.5 rounded text-xs font-bold transition-all shadow"><i class="fa-solid fa-file-word ml-1"></i> تصدير Word</button>
-                            <button onclick="exportData('excel')" class="bg-emerald-700 hover:bg-emerald-600 text-white px-3 py-1.5 rounded text-xs font-bold transition-all shadow"><i class="fa-solid fa-file-csv ml-1"></i> تصدير Excel</button>
+                            <button onclick="exportCasesData('word')" class="bg-blue-700 hover:bg-blue-600 text-white px-3 py-1.5 rounded text-xs font-bold transition-all shadow"><i class="fa-solid fa-file-word ml-1"></i> تصدير Word</button>
+                            <button onclick="exportCasesData('excel')" class="bg-emerald-700 hover:bg-emerald-600 text-white px-3 py-1.5 rounded text-xs font-bold transition-all shadow"><i class="fa-solid fa-file-csv ml-1"></i> تصدير Excel</button>
                         </div>
                     </div>
                     <div class="overflow-x-auto"><table class="w-full text-right text-xs text-slate-300"><thead class="bg-slate-950 text-amber-400"><tr><th class="p-3">التوقيت</th><th class="p-3">المستخدم</th><th class="p-3">التفاصيل</th><th class="p-3 text-center">عنوان الـ IP</th><th class="p-3 text-center">إجراءات العرض</th></tr></thead><tbody id="activityTbody" class="divide-y divide-slate-800"></tbody></table></div>
@@ -587,15 +837,15 @@
                 <div class="bg-slate-900 border border-slate-800 rounded-xl p-6 mb-6 flex flex-wrap justify-between items-center shadow-md gap-4">
                     <h3 class="font-bold text-amber-400"><i class="fa-solid fa-users-gear ml-1"></i> إدارة الحسابات والبيانات</h3>
                     <div class="flex gap-2">
-                        <button onclick="exportData('word')" class="bg-blue-700 hover:bg-blue-600 text-white px-3 py-2 rounded text-xs font-bold transition-all shadow"><i class="fa-solid fa-file-word ml-1"></i> تصدير Word</button>
-                        <button onclick="exportData('excel')" class="bg-emerald-700 hover:bg-emerald-600 text-white px-3 py-2 rounded text-xs font-bold transition-all shadow"><i class="fa-solid fa-file-csv ml-1"></i> تصدير Excel</button>
+                        <button onclick="exportCasesData('word')" class="bg-blue-700 hover:bg-blue-600 text-white px-3 py-2 rounded text-xs font-bold transition-all shadow"><i class="fa-solid fa-file-word ml-1"></i> تصدير Word</button>
+                        <button onclick="exportCasesData('excel')" class="bg-emerald-700 hover:bg-emerald-600 text-white px-3 py-2 rounded text-xs font-bold transition-all shadow"><i class="fa-solid fa-file-csv ml-1"></i> تصدير Excel</button>
                         <button onclick="openUserModal()" class="bg-amber-600 hover:bg-amber-500 text-white px-4 py-2 rounded text-xs font-bold transition-all shadow"><i class="fa-solid fa-user-plus ml-1"></i> إضافة حساب</button>
                     </div>
                 </div>
                 <div class="bg-slate-900 border border-slate-800 rounded-xl p-6 mb-6 overflow-x-auto"><table class="w-full text-right text-xs"><thead class="bg-slate-950 text-amber-400"><tr><th class="p-3">حساب الدخول</th><th class="p-3">الاسم الكامل</th><th class="p-3">الصفة</th><th class="p-3">النقاط</th><th class="p-3 text-center">إجراء</th></tr></thead><tbody id="usersTbody" class="divide-y divide-slate-800 text-slate-300"></tbody></table></div>
                 <div id="adminConfigSection" class="grid grid-cols-1 md:grid-cols-2 gap-6 hidden">
                     <div class="bg-slate-900 border border-slate-800 rounded-xl p-6 md:col-span-2">
-                        <h3 class="text-sm font-bold text-amber-400 mb-2"><i class="fa-solid fa-envelope-open-text ml-1"></i> إدارة صيغ الرسائل (حصري لمدير النظام ومدير الإدارة)</h3>
+                        <h3 class="text-sm font-bold text-amber-400 mb-2"><i class="fa-solid fa-envelope-open-text ml-1"></i> إدارة صيغ الرسائل (حصري لمدير النظام ومدير الهيئة)</h3>
                         <p class="text-[11px] text-slate-400 mb-3">عند تعدد أسماء الطرف يتم إدراج كافة الأسماء تلقائياً. اضغط على أي متغير لإدراجه في الرسالة النشطة:</p>
                         <div class="flex flex-wrap gap-2 mb-4 text-[11px]" id="templateVarButtons">
                             <button type="button" onclick="insertTemplateVar('[اسم المدعي]')" class="bg-slate-800 hover:bg-amber-600/30 text-amber-300 border border-amber-500/30 px-2.5 py-1 rounded">+ اسم المدعي</button>
@@ -605,8 +855,13 @@
                             <button type="button" onclick="insertTemplateVar('[التاريخ]')" class="bg-slate-800 hover:bg-amber-600/30 text-amber-300 border border-amber-500/30 px-2.5 py-1 rounded">+ التاريخ</button>
                             <button type="button" onclick="insertTemplateVar('[الساعة]')" class="bg-slate-800 hover:bg-amber-600/30 text-amber-300 border border-amber-500/30 px-2.5 py-1 rounded">+ الساعة</button>
                             <button type="button" onclick="insertTemplateVar('[اسم أمين السر]')" class="bg-slate-800 hover:bg-amber-600/30 text-amber-300 border border-amber-500/30 px-2.5 py-1 rounded">+ اسم أمين السر</button>
+                            <button type="button" onclick="insertTemplateVar('[اسم الطرف]')" class="bg-slate-800 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 px-2.5 py-1 rounded">+ اسم الطرف (مجمعة)</button>
+                            <button type="button" onclick="insertTemplateVar('[الجلسة]')" class="bg-slate-800 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 px-2.5 py-1 rounded">+ الجلسة (مجمعة)</button>
+                            <button type="button" onclick="insertTemplateVar('[قائمة الدعاوى]')" class="bg-slate-800 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 px-2.5 py-1 rounded">+ قائمة الدعاوى (مجمعة)</button>
+                            <button type="button" onclick="insertTemplateVar('[عدد القضايا]')" class="bg-slate-800 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 px-2.5 py-1 rounded">+ عدد القضايا (مجمعة)</button>
+                            <button type="button" onclick="insertTemplateVar('[رابط المحكمة]')" class="bg-slate-800 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 px-2.5 py-1 rounded">+ رابط المحكمة</button>
                         </div>
-                        <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-3">
+                        <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4">
                             <div>
                                 <label class="block text-xs text-emerald-400 font-bold mb-1">صيغة رسالة المدعى عليه</label>
                                 <textarea id="adminMsgDefendant" onfocus="window.lastFocusedTemplate='adminMsgDefendant'" rows="6" class="w-full bg-slate-800 border border-slate-700 rounded p-3 text-xs text-white outline-none focus:border-amber-500"></textarea>
@@ -620,11 +875,21 @@
                                 <textarea id="adminMsg2" onfocus="window.lastFocusedTemplate='adminMsg2'" rows="6" class="w-full bg-slate-800 border border-slate-700 rounded p-3 text-xs text-white outline-none focus:border-amber-500"></textarea>
                             </div>
                         </div>
+                        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-3">
+                            <div>
+                                <label class="block text-xs text-emerald-300 font-bold mb-1">صيغة الرسالة المجمعة — مدعى عليه مكرر</label>
+                                <textarea id="adminMsgBulkDefendant" onfocus="window.lastFocusedTemplate='adminMsgBulkDefendant'" rows="6" class="w-full bg-slate-800 border border-slate-700 rounded p-3 text-xs text-white outline-none focus:border-emerald-500"></textarea>
+                            </div>
+                            <div>
+                                <label class="block text-xs text-teal-300 font-bold mb-1">صيغة الرسالة المجمعة — مدعي مكرر</label>
+                                <textarea id="adminMsgBulkClaimant" onfocus="window.lastFocusedTemplate='adminMsgBulkClaimant'" rows="6" class="w-full bg-slate-800 border border-slate-700 rounded p-3 text-xs text-white outline-none focus:border-teal-500"></textarea>
+                            </div>
+                        </div>
                         <button onclick="saveAdminTemplates()" class="bg-amber-600 hover:bg-amber-500 text-white font-bold px-6 py-2 rounded text-xs transition-colors">حفظ صيغ الرسائل</button>
                     </div>
                     <div id="adminBackupCard" class="bg-slate-900 border border-slate-800 rounded-xl p-6 md:col-span-2 hidden">
                         <h3 class="text-sm font-bold text-amber-400 mb-3"><i class="fa-solid fa-database ml-1"></i> النسخ الاحتياطي (خاص بالمدير)</h3>
-                        <p class="text-xs text-slate-400 mb-4">يمكنك تحميل نسخة كاملة مشفرة من قاعدة البيانات، أو استعادة نسخة سابقة. الرجاء الحذر عند الاستعادة حيث ستستبدل البيانات الحالية.</p>
+                        <p class="text-xs text-slate-400 mb-4">يمكنك تحميل نسخة كاملة من قاعدة البيانات، أو استعادة نسخة سابقة. الرجاء الحذر عند الاستعادة حيث ستستبدل البيانات الحالية.</p>
                         <div class="flex gap-2">
                             <button onclick="backupDB()" class="bg-blue-600 hover:bg-blue-500 text-white font-bold px-4 py-2 rounded text-xs transition-colors shadow"><i class="fa-solid fa-download ml-1"></i> تحميل النسخة الاحتياطية</button>
                             <label class="bg-rose-700 hover:bg-rose-600 text-white font-bold px-4 py-2 rounded text-xs transition-colors shadow cursor-pointer">
@@ -648,7 +913,13 @@
                 <div class="bg-slate-900 border border-slate-800 rounded-xl p-6">
                     <div class="flex flex-wrap justify-between items-center gap-3 mb-4">
                         <h3 class="text-sm font-bold text-amber-400"><i class="fa-solid fa-building-columns ml-1"></i> سجل الممثلين</h3>
-                        <input type="text" id="searchReps" onkeyup="renderRepsTable()" class="bg-slate-800 border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-64 focus:border-amber-500 outline-none transition-colors" placeholder="بحث باسم الجهة، الممثل، أو الهاتف...">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <div id="repExportButtons" class="hidden flex gap-2">
+                                <button onclick="exportRepsData('word')" class="bg-blue-700 hover:bg-blue-600 text-white px-3 py-1.5 rounded text-xs font-bold transition shadow"><i class="fa-solid fa-file-word ml-1"></i> تصدير Word</button>
+                                <button onclick="exportRepsData('excel')" class="bg-emerald-700 hover:bg-emerald-600 text-white px-3 py-1.5 rounded text-xs font-bold transition shadow"><i class="fa-solid fa-file-csv ml-1"></i> تصدير Excel</button>
+                            </div>
+                            <input type="text" id="searchReps" onkeyup="renderRepsTable()" class="bg-slate-800 border border-slate-700 rounded px-3 py-1.5 text-xs text-white w-64 focus:border-amber-500 outline-none transition-colors" placeholder="بحث باسم الجهة، الممثل، أو الهاتف...">
+                        </div>
                     </div>
                     <table class="w-full text-right text-xs"><thead class="bg-slate-950 text-amber-400"><tr><th class="p-3">الجهة</th><th class="p-3">الممثل</th><th class="p-3">الهاتف</th><th class="p-3 text-center">أُضيفت بواسطة</th><th class="p-3 text-center">إجراء</th></tr></thead><tbody id="repsTbody" class="divide-y divide-slate-800 text-slate-300"></tbody></table>
                 </div>
@@ -658,7 +929,7 @@
                     <h3 class="text-sm font-bold text-amber-400 mb-4"><i class="fa-solid fa-calendar-plus ml-1"></i> إضافة مهام لجدول العمل</h3>
                     <form onsubmit="handleSaveSchedule(event)" class="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
                         <div><label class="block text-slate-300 mb-1">اليوم</label><select id="schDay" class="w-full bg-slate-800 border border-slate-700 rounded p-2 text-white"><option>السبت</option><option>الأحد</option><option>الإثنين</option><option>الثلاثاء</option><option>الأربعاء</option><option>الخميس</option></select></div>
-                        <div><label class="block text-slate-300 mb-1">القاضي</label><select id="schJudge" class="w-full bg-slate-800 border border-slate-700 rounded p-2 text-white"></select></div>
+                        <div><label class="block text-slate-300 mb-1">القاضي / مدير الهيئة</label><select id="schJudge" class="w-full bg-slate-800 border border-slate-700 rounded p-2 text-white"></select></div>
                         <div><label class="block text-slate-300 mb-1">أمين السر</label><select id="schSec" class="w-full bg-slate-800 border border-slate-700 rounded p-2 text-white"></select></div>
                         <div class="md:col-span-3 text-left mt-2"><button type="submit" class="gold-gradient text-slate-950 hover:brightness-110 font-bold px-6 py-2 rounded shadow transition-all"><i class="fa-solid fa-plus ml-1"></i> تثبيت بالجدول</button></div>
                     </form>
@@ -666,7 +937,7 @@
                 <div class="bg-slate-900 border border-slate-800 rounded-xl p-6">
                     <h3 class="text-sm font-bold text-slate-200 mb-4"><i class="fa-solid fa-table ml-1"></i> الجدول المعتمد لك:</h3>
                     <table class="w-full text-right text-xs">
-                        <thead class="bg-slate-950 text-amber-400"><tr><th class="p-3 w-1/4">اليوم</th><th class="p-3 w-1/3">القاضي / المدير</th><th class="p-3 w-1/3">أمين السر</th><th class="p-3 text-center">إجراء</th></tr></thead>
+                        <thead class="bg-slate-950 text-amber-400"><tr><th class="p-3 w-1/4">اليوم</th><th class="p-3 w-1/3">القاضي / مدير الهيئة</th><th class="p-3 w-1/3">أمين السر</th><th class="p-3 text-center">إجراء</th></tr></thead>
                         <tbody id="schTbody" class="divide-y divide-slate-800 text-slate-300"></tbody>
                     </table>
                 </div>
@@ -675,6 +946,71 @@
 
         window.buildModalsHTML = function() {
             document.getElementById('modalsContainer').innerHTML = `
+                <div id="duplicateCaseModal" class="hidden fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
+                    <div class="bg-slate-900 rounded-xl w-full max-w-lg p-6 border border-amber-500/50 shadow-2xl">
+                        <div class="flex justify-between items-center mb-3">
+                            <h3 class="text-amber-400 font-bold text-sm"><i class="fa-solid fa-triangle-exclamation ml-1"></i> تنبيه: سبق إدخال هذه القضية</h3>
+                            <button onclick="cancelDuplicateCase()" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark"></i></button>
+                        </div>
+                        <p id="duplicateCaseDetails" class="text-xs text-slate-300 leading-relaxed bg-slate-950 border border-slate-800 rounded-lg p-3 mb-4"></p>
+                        <p class="text-xs text-amber-300 font-bold mb-5">هل ترغب في الاستمرار في إدخالها؟ سيتم عرض الأمر على مدير الهيئة (أو مدير النظام) في شاشة مراجعة التكرار للبت بالإبقاء على القديم أو حذفه وقبول الجديد.</p>
+                        <div class="flex justify-between gap-3">
+                            <button type="button" onclick="cancelDuplicateCase()" class="w-1/3 bg-slate-700 hover:bg-slate-600 p-2 rounded text-white text-xs font-bold">إلغاء الإدخال</button>
+                            <button type="button" onclick="submitDuplicateForReview()" class="w-2/3 gold-gradient text-slate-950 p-2 rounded text-xs font-bold shadow">استمرار وعرض الأمر على مدير الهيئة</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="bulkTransferModal" class="hidden fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
+                    <div class="bg-slate-900 rounded-xl w-full max-w-md p-6 border border-indigo-500/40 shadow-2xl">
+                        <div class="flex justify-between items-center mb-4">
+                            <h3 class="text-indigo-300 font-bold text-sm"><i class="fa-solid fa-layer-group ml-1"></i> نقل مجمّع للقضايا</h3>
+                            <button onclick="closeModal('bulkTransferModal')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark"></i></button>
+                        </div>
+                        <form onsubmit="executeBulkTransferCases(event)" class="space-y-4 text-xs">
+                            <p class="text-slate-300">عدد القضايا المحددة: <span id="bulkTransferCountLabel" class="text-amber-400 font-bold font-mono">0</span></p>
+                            <div>
+                                <label class="block text-slate-300 mb-1">نقل جميع القضايا المحددة إلى المستخدم</label>
+                                <select id="bulkTransferTargetUser" required class="w-full bg-slate-800 border border-slate-700 rounded p-2 text-white"></select>
+                            </div>
+                            <label class="flex items-center gap-2 text-slate-300 cursor-pointer">
+                                <input type="checkbox" id="bulkTransferUpdateSec" checked class="rounded border-slate-700">
+                                <span>تحديث أمين السر المختص إذا كان المستخدم الجديد أمين سر</span>
+                            </label>
+                            <div class="flex justify-between gap-3 pt-2">
+                                <button type="button" onclick="closeModal('bulkTransferModal')" class="w-1/3 bg-slate-700 hover:bg-slate-600 p-2 rounded text-white font-bold">إلغاء</button>
+                                <button type="submit" class="w-2/3 bg-indigo-600 hover:bg-indigo-500 text-white p-2 rounded font-bold shadow">تأكيد النقل المجمّع</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+
+                <div id="transferCaseModal" class="hidden fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
+                    <div class="bg-slate-900 rounded-xl w-full max-w-md p-6 border border-amber-500/40 shadow-2xl">
+                        <div class="flex justify-between items-center mb-4">
+                            <h3 class="text-amber-400 font-bold text-sm"><i class="fa-solid fa-right-left ml-1"></i> نقل ملكية القضية</h3>
+                            <button onclick="closeModal('transferCaseModal')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark"></i></button>
+                        </div>
+                        <form onsubmit="executeTransferCase(event)" class="space-y-4 text-xs">
+                            <input type="hidden" id="transferCaseId">
+                            <p class="text-slate-300">القضية: <span id="transferCaseNumLabel" class="text-amber-400 font-bold font-mono"></span></p>
+                            <p class="text-slate-400">المستخدم الحالي: <span id="transferCurrentCreatorLabel" class="text-slate-200 font-bold"></span></p>
+                            <div>
+                                <label class="block text-slate-300 mb-1">نقل إلى المستخدم</label>
+                                <select id="transferTargetUser" required class="w-full bg-slate-800 border border-slate-700 rounded p-2 text-white"></select>
+                            </div>
+                            <label class="flex items-center gap-2 text-slate-300 cursor-pointer">
+                                <input type="checkbox" id="transferUpdateSec" checked class="rounded border-slate-700">
+                                <span>تحديث أمين السر المختص إذا كان المستخدم الجديد أمين سر</span>
+                            </label>
+                            <div class="flex justify-between gap-3 pt-2">
+                                <button type="button" onclick="closeModal('transferCaseModal')" class="w-1/3 bg-slate-700 hover:bg-slate-600 p-2 rounded text-white font-bold">إلغاء</button>
+                                <button type="submit" class="w-2/3 gold-gradient text-slate-950 p-2 rounded font-bold shadow">تأكيد النقل</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+
                 <div id="excelDateModal" class="hidden fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
                     <div class="bg-slate-900 rounded-xl w-full max-w-md p-6 border border-emerald-500/30 shadow-2xl">
                         <h3 class="text-emerald-400 font-bold mb-4 text-sm"><i class="fa-solid fa-calendar-check ml-1"></i> تحديد الجلسة المجمعة لملفات الإكسيل</h3>
@@ -697,7 +1033,7 @@
                 <div id="missingCaseNumbersModal" class="hidden fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
                     <div class="bg-slate-900 rounded-xl w-full max-w-2xl p-6 border border-amber-500/40 shadow-2xl">
                         <h3 class="text-amber-400 font-bold mb-1 text-sm"><i class="fa-solid fa-hashtag ml-1"></i> استكمال أرقام القضايا غير المثبتة في ملفات الإكسيل</h3>
-                        <p class="text-xs text-slate-400 mb-4">القضايا التالية لم يرد لها رقم دعوى مثبت في الملف؛ راجع أسماء الأطراف وأدخل رقم القضية والسنة لتظهر بتنسيق ("الرقم" لسنة "السنة")، أو احذف أي قضية غير مرغوب فيها.</p>
+                        <p class="text-xs text-slate-400 mb-4">القضايا التالية لم يرد لها رقم دعوى مثبت في الملف؛ راجع أسماء الأطراف (ويمكنك البحث في الممثلين بجوار كل طرف)، وأدخل رقم القضية والسنة أو احذف أي قضية.</p>
                         <div id="missingCaseNumbersList" class="space-y-3 max-h-96 overflow-y-auto mb-5"></div>
                         <div class="flex flex-wrap justify-between gap-3">
                             <button onclick="skipMissingCaseNumbers()" class="bg-slate-700 hover:bg-slate-600 text-white px-4 py-2 rounded text-xs font-bold">تخطي (استخدام اسم الملف)</button>
@@ -714,6 +1050,18 @@
                         <div class="flex justify-between gap-3">
                             <button onclick="skipCorporatePhonesAndSave()" class="bg-slate-700 hover:bg-slate-600 text-white px-4 py-2 rounded text-xs font-bold">تخطي والحفظ بدون أرقام</button>
                             <button onclick="applyCorporatePhonesAndSave()" class="gold-gradient text-slate-950 px-5 py-2 rounded text-xs font-bold shadow hover:brightness-110">تطبيق على كافة الدعاوى وحفظ</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div id="bulkWaModal" class="hidden fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
+                    <div class="bg-slate-900 rounded-xl w-full max-w-xl p-6 border border-emerald-500/40 shadow-2xl">
+                        <div class="flex justify-between items-center mb-3"><h3 class="text-emerald-400 font-bold text-sm" id="bulkWaTitle"><i class="fa-brands fa-whatsapp ml-1"></i> إرسال رسالة مجمعة</h3><button onclick="closeModal('bulkWaModal')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark text-lg"></i></button></div>
+                        <p class="text-xs text-slate-400 mb-3" id="bulkWaSubtitle"></p>
+                        <textarea id="bulkWaText" rows="10" class="w-full bg-slate-800 border border-slate-700 rounded p-3 text-xs text-white mb-4 outline-none focus:border-emerald-500"></textarea>
+                        <div class="flex justify-between gap-3">
+                            <button onclick="closeModal('bulkWaModal')" class="bg-slate-700 hover:bg-slate-600 text-white px-4 py-2 rounded text-xs font-bold">إلغاء</button>
+                            <button onclick="executeSendBulkWA()" class="bg-emerald-600 hover:bg-emerald-500 text-white px-5 py-2 rounded text-xs font-bold shadow"><i class="fa-regular fa-paper-plane ml-1"></i> إرسال الرسالة المجمعة</button>
                         </div>
                     </div>
                 </div>
@@ -757,7 +1105,7 @@
                 
                 <div id="repModal" class="hidden fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
                     <div class="bg-slate-900 rounded-xl w-full max-w-md p-6 border border-amber-500/30 shadow-2xl">
-                        <div class="flex justify-between"><h3 class="text-amber-400 font-bold text-sm"><i class="fa-solid fa-address-book ml-1"></i> الدفتر (جهات الاتصال)</h3><button onclick="closeModal('repModal')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark"></i></button></div>
+                        <div class="flex justify-between"><h3 class="text-amber-400 font-bold text-sm" id="repModalTitle"><i class="fa-solid fa-address-book ml-1"></i> الدفتر (جهات الاتصال)</h3><button onclick="closeModal('repModal')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark"></i></button></div>
                         <input type="text" id="repSearch" onkeyup="filterRepSearch()" placeholder="بحث باسم الجهة أو الممثل..." class="w-full mt-4 p-2 bg-slate-800 text-white rounded border border-slate-700 text-xs focus:border-amber-500 outline-none">
                         <div id="repList" class="mt-4 max-h-60 overflow-y-auto pr-1"></div>
                     </div>
@@ -772,7 +1120,7 @@
                             <div><label class="block text-slate-300 mb-1">الاسم الكامل</label><input type="text" id="uName" required placeholder="الاسم ثلاثي" class="w-full p-2 bg-slate-800 text-white border border-slate-700 rounded"></div>
                             <div><label class="text-slate-300 block mb-1">البريد الإلكتروني (@eecourts.gov.eg)</label><input type="text" id="uEmail" class="w-full bg-slate-800 border border-slate-700 text-white rounded p-2 text-left outline-none focus:border-amber-500" dir="ltr"></div>
                             <div><label class="block text-slate-300 mb-1">كلمة المرور</label><input type="password" id="uPass" placeholder="••••••••" class="w-full p-2 bg-slate-800 text-white border border-slate-700 rounded"></div>
-                            <div><label class="block text-slate-300 mb-1">الدور والصلاحية</label><select id="uRole" class="w-full p-2 bg-slate-800 text-white border border-slate-700 rounded"><option>أمين سر</option><option>قاضي تحضير</option><option>مدير إدارة</option><option>مدير نظام</option></select></div>
+                            <div><label class="block text-slate-300 mb-1">الدور والصلاحية</label><select id="uRole" class="w-full p-2 bg-slate-800 text-white border border-slate-700 rounded"><option>أمين سر</option><option>قاضي تحضير</option><option>مدير الهيئة</option><option>مدير نظام</option></select></div>
                             <button type="submit" class="w-full gold-gradient p-2.5 font-bold text-slate-900 rounded shadow">حفظ البيانات</button>
                         </form>
                     </div>
@@ -793,7 +1141,131 @@
             `;
         }
 
-        window.closeModal = function(id) { document.getElementById(id).classList.add('hidden'); }
+        window.closeModal = function(id) {
+            document.getElementById(id).classList.add('hidden');
+            if (window.pendingRemoteRender && !window.isAnyModalOpen() && window.currentUser) {
+                window.pendingRemoteRender = false;
+                window.switchTab(window.activeTab);
+            }
+        }
+
+        window.toggleCaseSelection = function(caseId, checked) {
+            if (checked) window.selectedCaseIds.add(caseId);
+            else window.selectedCaseIds.delete(caseId);
+            window.updateSelectedCasesUI();
+        }
+
+        window.toggleSelectAllVisibleCases = function(checked) {
+            const boxes = document.querySelectorAll('.case-select-chk');
+            boxes.forEach(b => {
+                b.checked = checked;
+                if (checked) window.selectedCaseIds.add(b.value);
+                else window.selectedCaseIds.delete(b.value);
+            });
+            window.updateSelectedCasesUI();
+        }
+
+        window.updateSelectedCasesUI = function() {
+            const el = document.getElementById('selectedCasesCount');
+            if (el) el.textContent = window.selectedCaseIds.size;
+        }
+
+        window.openBulkTransferModal = function() {
+            if (!window.isAdminOrManager()) {
+                window.showToast('النقل المجمّع متاح لمدير النظام ومدير الهيئة حصرياً.', 'error');
+                return;
+            }
+            if (!window.selectedCaseIds.size) {
+                window.showToast('يرجى تحديد قضية واحدة على الأقل للنقل المجمّع.', 'error');
+                return;
+            }
+            document.getElementById('bulkTransferCountLabel').textContent = window.selectedCaseIds.size;
+            const sel = document.getElementById('bulkTransferTargetUser');
+            const candidates = (window.db.users || []).filter(u => u.username !== 'admin');
+            sel.innerHTML = candidates.map(u => `<option value="${window.escapeHTML(u.fullName)}">${window.escapeHTML(u.fullName)} (${window.escapeHTML(u.role)})</option>`).join('');
+            document.getElementById('bulkTransferUpdateSec').checked = true;
+            document.getElementById('bulkTransferModal').classList.remove('hidden');
+        }
+
+        window.executeBulkTransferCases = function(e) {
+            e.preventDefault();
+            if (!window.isAdminOrManager()) return;
+            const newCreator = document.getElementById('bulkTransferTargetUser').value;
+            const updateSec = document.getElementById('bulkTransferUpdateSec').checked;
+            const targetUser = (window.db.users || []).find(u => u.fullName === newCreator);
+            const patch = {};
+            let movedCount = 0;
+
+            (window.db.cases || []).forEach((c, idx) => {
+                if (window.selectedCaseIds.has(c.id) && c.creator !== newCreator) {
+                    c.creator = newCreator;
+                    patch[`cases/${idx}/creator`] = newCreator;
+                    if (updateSec && targetUser && targetUser.role === 'أمين سر') {
+                        c.secretaryName = newCreator;
+                        patch[`cases/${idx}/secretaryName`] = newCreator;
+                    }
+                    movedCount++;
+                }
+            });
+
+            if (movedCount > 0) {
+                window.savePaths(patch);
+                window.logActivity('نقل مجمّع للقضايا', `تم نقل ${movedCount} قضية إلى (${newCreator})`);
+                window.showToast(`تم نقل ${movedCount} قضية إلى ${newCreator}.`, 'success');
+            }
+            window.selectedCaseIds.clear();
+            window.closeModal('bulkTransferModal');
+            window.renderCasesTable();
+        }
+
+        window.openTransferCaseModal = function(caseId) {
+            if (!window.isAdminOrManager()) {
+                window.showToast('نقل القضايا متاح لمدير النظام ومدير الهيئة حصرياً.', 'error');
+                return;
+            }
+            const c = (window.db.cases || []).find(x => x.id === caseId);
+            if (!c) return;
+            document.getElementById('transferCaseId').value = c.id;
+            document.getElementById('transferCaseNumLabel').textContent = c.caseNum;
+            document.getElementById('transferCurrentCreatorLabel').textContent = c.creator || 'غير محدد';
+            const sel = document.getElementById('transferTargetUser');
+            const candidates = (window.db.users || []).filter(u => u.username !== 'admin');
+            sel.innerHTML = candidates.map(u => `<option value="${window.escapeHTML(u.fullName)}" ${u.fullName === c.creator ? 'selected' : ''}>${window.escapeHTML(u.fullName)} (${window.escapeHTML(u.role)})</option>`).join('');
+            document.getElementById('transferUpdateSec').checked = true;
+            document.getElementById('transferCaseModal').classList.remove('hidden');
+        }
+
+        window.executeTransferCase = function(e) {
+            e.preventDefault();
+            if (!window.isAdminOrManager()) return;
+            const caseId = document.getElementById('transferCaseId').value;
+            const newCreator = document.getElementById('transferTargetUser').value;
+            const updateSec = document.getElementById('transferUpdateSec').checked;
+            const cIdx = (window.db.cases || []).findIndex(x => x.id === caseId);
+            if (cIdx === -1 || !newCreator) return;
+            const c = window.db.cases[cIdx];
+
+            const oldCreator = c.creator;
+            if (oldCreator === newCreator) {
+                window.closeModal('transferCaseModal');
+                return;
+            }
+
+            c.creator = newCreator;
+            const patch = { [`cases/${cIdx}/creator`]: newCreator };
+            const targetUser = (window.db.users || []).find(u => u.fullName === newCreator);
+            if (updateSec && targetUser && targetUser.role === 'أمين سر') {
+                c.secretaryName = newCreator;
+                patch[`cases/${cIdx}/secretaryName`] = newCreator;
+            }
+
+            window.logActivity('نقل قضية', `تم نقل القضية ${c.caseNum} من (${oldCreator}) إلى (${newCreator})`);
+            window.savePaths(patch);
+            window.closeModal('transferCaseModal');
+            window.showToast(`تم نقل القضية ${c.caseNum} إلى ${newCreator}.`, 'success');
+            if (window.activeTab === 'caseDetails') window.openCaseDetails(c.id);
+            else window.renderCasesTable();
+        }
 
         window.openProfileModal = function() {
             document.getElementById('profName').value = window.currentUser.fullName;
@@ -805,15 +1277,19 @@
         window.saveProfile = async function(e) {
             e.preventDefault();
             const pass = document.getElementById('profPass').value;
-            const u = window.db.users.find(x => x.id === window.currentUser.id);
-            if(u) { 
+            const uIdx = window.db.users.findIndex(x => x.id === window.currentUser.id);
+            if(uIdx > -1) { 
+                const u = window.db.users[uIdx];
                 u.email = document.getElementById('profEmail').value.trim() + '@eecourts.gov.eg';
+                const patch = { [`users/${uIdx}/email`]: u.email };
                 if(pass) {
                     const h = await window.hashPassword(pass);
-                    u.password = h; alert('تم تغيير كلمة المرور بنجاح'); 
+                    u.password = h;
+                    patch[`users/${uIdx}/password`] = h;
+                    alert('تم تغيير كلمة المرور بنجاح'); 
                 }
                 window.currentUser = u;
-                window.saveDB(); 
+                window.savePaths(patch); 
             }
             window.closeModal('profileModal');
         }
@@ -824,16 +1300,38 @@
             tb.innerHTML = sorted.map((u, i) => `
                 <tr class="hover:bg-slate-800/60">
                     <td class="p-3 text-amber-500 font-bold">${i+1}</td>
-                    <td class="p-3 text-white">${u.fullName}</td>
-                    <td class="p-3 text-slate-400 text-[10px]">${u.role}</td>
+                    <td class="p-3 text-white">${window.escapeHTML(u.fullName)}</td>
+                    <td class="p-3 text-slate-400 text-[10px]">${window.escapeHTML(u.role)}</td>
                     <td class="p-3 font-mono text-emerald-400 font-bold">${u.points||0} pt</td>
                 </tr>
             `).join('');
             document.getElementById('leaderboardModal').classList.remove('hidden');
         }
 
+        window.findExistingCaseByNumber = function(caseNum) {
+            const targetKey = window.normalizeCaseKey(caseNum);
+            if (!targetKey) return null;
+            return (window.db.cases || []).find(c => window.normalizeCaseKey(c.caseNum) === targetKey) || null;
+        }
+
+        window.finalizeCaseInsertion = function(newCase, formEl) {
+            if(!window.db.cases) window.db.cases = [];
+            window.db.cases.unshift(newCase);
+            window.savePaths({ cases: window.db.cases });
+            window.addPoints(1); 
+            window.logActivity('تسجيل دعوى يدوي', `تسجيل دعوى رقم ${newCase.caseNum}`);
+            
+            if (formEl) formEl.reset(); 
+            window.claimantCount = 1;
+            window.defendantCount = 1;
+            document.getElementById('claimantsContainer').innerHTML = `<div class="grid grid-cols-1 md:grid-cols-2 gap-4"><div><label class="block text-slate-300 mb-1">اسم المدعي <button type="button" onclick="openRepModal('claimant', 0)" class="text-amber-500 hover:text-amber-400 float-left transition-colors"><i class="fa-solid fa-address-book"></i> الدفتر</button></label><input type="text" id="claimantName_0" class="claimant-name w-full bg-slate-800 rounded p-2 text-white" required></div><div><label class="block text-slate-300 mb-1">هاتف المدعي (اختياري)</label><input type="tel" id="claimantPhone_0" class="claimant-phone w-full bg-slate-800 rounded p-2 text-white"></div></div>`;
+            document.getElementById('defendantsContainer').innerHTML = `<div class="grid grid-cols-1 md:grid-cols-2 gap-4"><div><label class="block text-slate-300 mb-1">اسم المدعى عليه <button type="button" onclick="openRepModal('defendant', 0)" class="text-amber-500 hover:text-amber-400 float-left transition-colors"><i class="fa-solid fa-address-book"></i> الدفتر</button></label><input type="text" class="def-name w-full bg-slate-800 rounded p-2 text-white" required id="defendantName_0"></div><div><label class="block text-slate-300 mb-1">هاتف المدعى عليه (اختياري)</label><input type="tel" class="def-phone w-full bg-slate-800 rounded p-2 text-white" id="defendantPhone_0"></div></div>`;
+            window.renderCasesTable();
+        }
+
         window.handleSaveCase = function(e) {
             e.preventDefault(); 
+            const formEl = e.target;
             const sessionDate = document.getElementById('sessionDate').value;
             
             if(window.isPastDate(sessionDate)) { alert('عفواً، لا يمكن تحديد تاريخ جلسة سابق لتاريخ اليوم!'); return; }
@@ -868,48 +1366,160 @@
 
             if(claimantsArr.length === 0) { alert('يجب إضافة مدعي واحد على الأقل.'); return; }
 
+            const formattedDate = window.formatDateDDMMYYYY(sessionDate);
             const newCase = {
                 id: 'case_' + Date.now(), caseNum: caseNum,
                 claimants: claimantsArr, 
                 defendants: defendantsArr, 
-                dateStr: window.formatDateDDMMYYYY(sessionDate), dayStr: window.getDayNameFromDate(sessionDate), timeStr: window.formatArabicTime(document.getElementById('sessionTime').value),
+                dateStr: formattedDate, sessionDates: [formattedDate], dayStr: window.getDayNameFromDate(sessionDate), timeStr: window.formatArabicTime(document.getElementById('sessionTime').value),
                 secretaryName: secretaryChoice, creator: window.currentUser.fullName, createdAt: window.getCairoDateTimeString(), notificationsSent: []
             };
-            if(!window.db.cases) window.db.cases = [];
-            window.db.cases.unshift(newCase);
-            window.saveDB();
-            window.addPoints(1); 
-            window.logActivity('تسجيل دعوى يدوي', `تسجيل دعوى رقم ${newCase.caseNum}`);
-            
-            e.target.reset(); 
-            window.claimantCount = 1;
-            window.defendantCount = 1;
-            document.getElementById('claimantsContainer').innerHTML = `<div class="grid grid-cols-1 md:grid-cols-2 gap-4"><div><label class="block text-slate-300 mb-1">اسم المدعي <button type="button" onclick="openRepModal('claimant', 0)" class="text-amber-500 hover:text-amber-400 float-left transition-colors"><i class="fa-solid fa-address-book"></i> الدفتر</button></label><input type="text" id="claimantName_0" class="claimant-name w-full bg-slate-800 rounded p-2 text-white" required></div><div><label class="block text-slate-300 mb-1">هاتف المدعي (اختياري)</label><input type="tel" id="claimantPhone_0" class="claimant-phone w-full bg-slate-800 rounded p-2 text-white"></div></div>`;
-            document.getElementById('defendantsContainer').innerHTML = `<div class="grid grid-cols-1 md:grid-cols-2 gap-4"><div><label class="block text-slate-300 mb-1">اسم المدعى عليه <button type="button" onclick="openRepModal('defendant', 0)" class="text-amber-500 hover:text-amber-400 float-left transition-colors"><i class="fa-solid fa-address-book"></i> الدفتر</button></label><input type="text" class="def-name w-full bg-slate-800 rounded p-2 text-white" required id="defendantName_0"></div><div><label class="block text-slate-300 mb-1">هاتف المدعى عليه (اختياري)</label><input type="tel" class="def-phone w-full bg-slate-800 rounded p-2 text-white" id="defendantPhone_0"></div></div>`;
-            
-            window.renderCasesTable();
+
+            const existingCase = window.findExistingCaseByNumber(caseNum);
+            if (existingCase) {
+                window.pendingDuplicateCase = { newCase, existingCaseId: existingCase.id, formEl };
+                const parties = window.getCaseParties(existingCase);
+                document.getElementById('duplicateCaseDetails').innerHTML = `
+                    رقم الدعوى: <strong class="text-amber-400 font-mono">${window.escapeHTML(existingCase.caseNum)}</strong><br>
+                    مسجلة مسبقاً لدى: <strong>${window.escapeHTML(existingCase.creator || 'غير محدد')}</strong> — جلسة: <span class="font-mono">${window.escapeHTML(existingCase.dateStr)}</span><br>
+                    المدعون: ${window.escapeHTML(parties.claimants.map(p => p.name).join(' ، ') || '-')} | المدعى عليهم: ${window.escapeHTML(parties.defendants.map(p => p.name).join(' ، ') || '-')}
+                `;
+                document.getElementById('duplicateCaseModal').classList.remove('hidden');
+                return;
+            }
+
+            window.finalizeCaseInsertion(newCase, formEl);
+        }
+
+        window.cancelDuplicateCase = function() {
+            window.pendingDuplicateCase = null;
+            window.closeModal('duplicateCaseModal');
+        }
+
+        window.submitDuplicateForReview = function() {
+            const pending = window.pendingDuplicateCase;
+            if (!pending) return;
+            if (!window.db.duplicateReviews) window.db.duplicateReviews = [];
+
+            const reviewId = 'dup_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+            window.db.duplicateReviews.unshift({
+                id: reviewId,
+                caseNum: pending.newCase.caseNum,
+                existingCaseId: pending.existingCaseId,
+                newCase: pending.newCase,
+                requestedBy: window.currentUser.fullName,
+                requestedAt: window.getCairoDateTimeString(),
+                status: 'pending'
+            });
+
+            window.savePaths({ duplicateReviews: window.db.duplicateReviews });
+            window.logActivity('طلب مراجعة تكرار دعوى', `تم إرسال الدعوى المكررة ${pending.newCase.caseNum} إلى مدير الهيئة للمراجعة`);
+            window.updateDuplicatesBadge();
+
+            if (pending.formEl) pending.formEl.reset();
+            window.pendingDuplicateCase = null;
+            window.closeModal('duplicateCaseModal');
+            window.showToast('تم إرسال طلب المراجعة إلى مدير الهيئة في شاشة مراجعة التكرار.', 'info');
+        }
+
+        window.renderDuplicatesTable = function() {
+            const tb = document.getElementById('duplicatesTbody');
+            if (!tb) return;
+            if (!window.isAdminOrManager()) {
+                tb.innerHTML = '<tr><td colspan="5" class="p-6 text-center text-rose-400">غير مصرح لك بالوصول إلى هذه الشاشة.</td></tr>';
+                return;
+            }
+            const list = (window.db.duplicateReviews || []).filter(r => r.status === 'pending');
+            if (!list.length) {
+                tb.innerHTML = '<tr><td colspan="5" class="p-6 text-center text-slate-500">لا توجد طلبات مراجعة تكرار معلقة.</td></tr>';
+                return;
+            }
+
+            tb.innerHTML = list.map(r => {
+                const oldCase = (window.db.cases || []).find(c => c.id === r.existingCaseId);
+                const oldParties = oldCase ? window.getCaseParties(oldCase) : { claimants: [], defendants: [] };
+                const newParties = r.newCase ? window.getCaseParties(r.newCase) : { claimants: [], defendants: [] };
+
+                return `
+                    <tr class="hover:bg-slate-800/60 align-top">
+                        <td class="p-3 font-mono font-bold text-amber-400">${window.escapeHTML(r.caseNum)}</td>
+                        <td class="p-3 text-[11px]">
+                            ${oldCase ? `
+                                <div class="text-slate-200 font-bold">المدخل: ${window.escapeHTML(oldCase.creator || '-')}</div>
+                                <div class="text-slate-400">الجلسة: <span class="font-mono">${window.escapeHTML(oldCase.dateStr)}</span></div>
+                                <div class="text-slate-300 mt-1">المدعون: ${window.escapeHTML(oldParties.claimants.map(p => p.name).join(' ، ') || '-')}</div>
+                                <div class="text-slate-300">المدعى عليهم: ${window.escapeHTML(oldParties.defendants.map(p => p.name).join(' ، ') || '-')}</div>
+                            ` : '<span class="text-rose-400">تم حذف الإدخال القديم مسبقاً</span>'}
+                        </td>
+                        <td class="p-3 text-[11px]">
+                            <div class="text-emerald-300 font-bold">الجلسة: <span class="font-mono">${window.escapeHTML(r.newCase?.dateStr || '-')}</span></div>
+                            <div class="text-slate-300 mt-1">المدعون: ${window.escapeHTML(newParties.claimants.map(p => p.name).join(' ، ') || '-')}</div>
+                            <div class="text-slate-300">المدعى عليهم: ${window.escapeHTML(newParties.defendants.map(p => p.name).join(' ، ') || '-')}</div>
+                        </td>
+                        <td class="p-3 text-[11px] text-slate-300">
+                            <div>${window.escapeHTML(r.requestedBy)}</div>
+                            <div class="text-[10px] text-slate-500 font-mono">${window.escapeHTML(r.requestedAt)}</div>
+                        </td>
+                        <td class="p-3 text-center space-y-1.5">
+                            <button onclick="resolveDuplicateReview('${r.id}', 'keep_old')" class="w-full bg-slate-700 hover:bg-slate-600 text-white px-3 py-1.5 rounded text-[11px] font-bold">الإبقاء على القديم</button>
+                            <button onclick="resolveDuplicateReview('${r.id}', 'replace_new')" class="w-full bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 rounded text-[11px] font-bold">حذف القديم وقبول الجديد</button>
+                        </td>
+                    </tr>
+                `;
+            }).join('');
+        }
+
+        window.resolveDuplicateReview = function(reviewId, decision) {
+            if (!window.isAdminOrManager()) return;
+            const list = window.db.duplicateReviews || [];
+            const rIdx = list.findIndex(r => r.id === reviewId);
+            if (rIdx === -1) return;
+            const review = list[rIdx];
+
+            if (decision === 'replace_new') {
+                const oldIdx = (window.db.cases || []).findIndex(c => c.id === review.existingCaseId);
+                if (oldIdx > -1) {
+                    const oldCase = window.db.cases[oldIdx];
+                    if (!window.db.deletedCases) window.db.deletedCases = [];
+                    oldCase.deletedBy = window.currentUser.fullName;
+                    oldCase.deletedAt = window.getCairoDateTimeString();
+                    window.db.deletedCases.unshift(oldCase);
+                    window.db.cases.splice(oldIdx, 1);
+                }
+                if (review.newCase) {
+                    review.newCase.creator = review.requestedBy || review.newCase.creator;
+                    window.db.cases.unshift(review.newCase);
+                }
+                window.logActivity('مراجعة تكرار (استبدال)', `تم حذف القديم وقبول الجديد للدعوى ${review.caseNum}`);
+                window.showToast(`تم حذف القديم وقبول الإدخال الجديد للدعوى ${review.caseNum}.`, 'success');
+            } else {
+                window.logActivity('مراجعة تكرار (إبقاء القديم)', `تم الإبقاء على الإدخال القديم للدعوى ${review.caseNum}`);
+                window.showToast(`تم الإبقاء على الإدخال القديم للدعوى ${review.caseNum}.`, 'info');
+            }
+
+            review.status = decision;
+            review.resolvedBy = window.currentUser.fullName;
+            review.resolvedAt = window.getCairoDateTimeString();
+
+            window.savePaths({
+                cases: window.db.cases,
+                deletedCases: window.db.deletedCases,
+                duplicateReviews: window.db.duplicateReviews
+            });
+            window.updateDuplicatesBadge();
+            window.renderDuplicatesTable();
         }
 
         window.parseJoinedCaseNumber = function(raw) {
             if (!raw) return '';
             let s = window.toLatinDigits(raw);
-
-            s = s
-                .replace(/(?:ال)?اقتصادي[ةه]?/gi, ' ')
-                .replace(/لسن[ةه]/gi, ' ')
-                .replace(/رقم/gi, ' ')
-                .replace(/\s+/g, ' ')
-                .trim();
-
+            s = s.replace(/(?:ال)?اقتصادي[ةه]?/gi, ' ').replace(/لسن[ةه]/gi, ' ').replace(/رقم/gi, ' ').replace(/\s+/g, ' ').trim();
             const judicialMatch = s.match(/(\d+)\s*[\/\-\\]?\s*(\d+\s*ق)/i);
             if (judicialMatch) return window.formatCaseNumberDisplay(judicialMatch[1], judicialMatch[2]);
-
             const gregMatch = s.match(/(\d+)\s*[\/\-\\]?\s*(\d{4})/);
             if (gregMatch) return window.formatCaseNumberDisplay(gregMatch[1], gregMatch[2]);
-
             const shortMatch = s.match(/(\d+)\s*[\/\-\\]\s*(\d+)/);
             if (shortMatch) return window.formatCaseNumberDisplay(shortMatch[1], shortMatch[2]);
-
             return s;
         };
 
@@ -955,35 +1565,12 @@
                         const clean = {};
                         for(const key in row) clean[normalizeKey(key)] = row[key];
 
-                        const partyName = String(
-                            clean['اسم الخصم (الخصم) (الخصم)'] ||
-                            clean['اسم الخصم'] ||
-                            clean['الخصم'] ||
-                            ''
-                        ).trim();
+                        const partyName = String(clean['اسم الخصم (الخصم) (الخصم)'] || clean['اسم الخصم'] || clean['الخصم'] || '').trim();
+                        const partyType = String(clean['نوع الخصم حسب الخدمه'] || clean['نوع الخصم'] || '').trim();
+                        const phone = window.normalizePhone(clean['رقم التليفون'] || clean['رقم الهاتف'] || clean['التليفون'] || '');
+                        const rawJoined = String(clean['الدعوي المضمومه'] || clean['رقم الدعوي'] || '').trim();
 
-                        const partyType = String(
-                            clean['نوع الخصم حسب الخدمه'] ||
-                            clean['نوع الخصم'] ||
-                            ''
-                        ).trim();
-
-                        const phone = window.normalizePhone(
-                            clean['رقم التليفون'] ||
-                            clean['رقم الهاتف'] ||
-                            clean['التليفون'] ||
-                            ''
-                        );
-
-                        const rawJoined = String(
-                            clean['الدعوي المضمومه'] ||
-                            clean['رقم الدعوي'] ||
-                            ''
-                        ).trim();
-
-                        if(rawJoined && !joinedCaseNum) {
-                            joinedCaseNum = window.parseJoinedCaseNumber(rawJoined);
-                        }
+                        if(rawJoined && !joinedCaseNum) joinedCaseNum = window.parseJoinedCaseNumber(rawJoined);
                         if(!partyName) return;
 
                         const entry = { name: partyName, phone };
@@ -999,10 +1586,13 @@
                             id: 'case_' + Date.now() + '_' + fIdx,
                             sourceFileName: fallbackNum,
                             caseNum: hasExplicitCaseNum ? joinedCaseNum : '',
+                            draftNum: '',
+                            draftYear: String(new Date().getFullYear()),
                             needsCaseNumber: !hasExplicitCaseNum,
                             claimants,
                             defendants,
                             dateStr: standardFormattedDate,
+                            sessionDates: [standardFormattedDate],
                             dayStr: standardDayName,
                             timeStr: standardArabicTime,
                             secretaryName: window.currentUser.role === 'أمين سر' ? window.currentUser.fullName : 'غير محدد',
@@ -1028,6 +1618,15 @@
             window.openMissingCaseNumbersModal();
         }
 
+        window.captureMissingCaseDrafts = function() {
+            (window.missingCaseNumbersQueue || []).forEach((c, idx) => {
+                const numEl = document.getElementById(`missingCaseNum_${idx}`);
+                const yrEl = document.getElementById(`missingCaseYear_${idx}`);
+                if (numEl) c.draftNum = numEl.value;
+                if (yrEl) c.draftYear = yrEl.value;
+            });
+        }
+
         window.openMissingCaseNumbersModal = function() {
             const missing = (window.pendingBulkCases || []).filter(c => c.needsCaseNumber || !c.caseNum);
             if(!missing.length) {
@@ -1038,24 +1637,36 @@
             const currentYear = new Date().getFullYear();
 
             document.getElementById('missingCaseNumbersList').innerHTML = missing.map((c, idx) => {
-                const clNames = (c.claimants || []).map(p => p.name).join(' و ') || 'غير محدد';
-                const defNames = (c.defendants || []).map(p => p.name).join(' و ') || 'غير محدد';
+                const clRows = (c.claimants || []).map((p, pIdx) => `
+                    <div class="flex items-center gap-1.5 bg-slate-900 border border-slate-800 rounded px-2 py-1 text-[11px]">
+                        <span class="truncate flex-1 text-slate-200">${window.escapeHTML(p.name)}${p.phone ? ` (${window.escapeHTML(p.phone)})` : ''}</span>
+                        <button type="button" onclick="openBulkRepModal('${c.id}', 'claimant', ${pIdx})" title="بحث في الممثلين" class="text-amber-400 hover:text-amber-300"><i class="fa-solid fa-address-book"></i></button>
+                    </div>
+                `).join('') || '<span class="text-slate-500 text-[11px]">غير محدد</span>';
+
+                const defRows = (c.defendants || []).map((p, pIdx) => `
+                    <div class="flex items-center gap-1.5 bg-slate-900 border border-slate-800 rounded px-2 py-1 text-[11px]">
+                        <span class="truncate flex-1 text-slate-200">${window.escapeHTML(p.name)}${p.phone ? ` (${window.escapeHTML(p.phone)})` : ''}</span>
+                        <button type="button" onclick="openBulkRepModal('${c.id}', 'defendant', ${pIdx})" title="بحث في الممثلين" class="text-amber-400 hover:text-amber-300"><i class="fa-solid fa-address-book"></i></button>
+                    </div>
+                `).join('') || '<span class="text-slate-500 text-[11px]">غير محدد</span>';
+
                 return `
                     <div class="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-2">
                         <div class="flex flex-wrap justify-between items-center gap-2 text-[11px]">
-                            <span class="text-amber-400 font-bold"><i class="fa-solid fa-file-excel ml-1"></i> ملف: ${c.sourceFileName}</span>
+                            <span class="text-amber-400 font-bold"><i class="fa-solid fa-file-excel ml-1"></i> ملف: ${window.escapeHTML(c.sourceFileName)}</span>
                             <div class="flex items-center gap-2">
-                                <span class="text-slate-400">الجلسة: ${c.dateStr}</span>
+                                <span class="text-slate-400">الجلسة: ${window.escapeHTML(c.dateStr)}</span>
                                 <button type="button" onclick="removeMissingCaseFromQueue('${c.id}')" title="حذف هذه القضية من الاستيراد" class="bg-rose-900/60 hover:bg-rose-700 text-rose-200 px-2 py-0.5 rounded text-[10px] font-bold transition"><i class="fa-solid fa-trash-can ml-1"></i> حذف</button>
                             </div>
                         </div>
                         <div class="text-xs text-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            <div><span class="text-emerald-400 font-bold">المدعون:</span> ${clNames}</div>
-                            <div><span class="text-rose-400 font-bold">المدعى عليهم:</span> ${defNames}</div>
+                            <div class="space-y-1"><span class="text-emerald-400 font-bold block">المدعون:</span>${clRows}</div>
+                            <div class="space-y-1"><span class="text-rose-400 font-bold block">المدعى عليهم:</span>${defRows}</div>
                         </div>
                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                            <input type="text" id="missingCaseNum_${idx}" placeholder="رقم الدعوى (مثال: 748)" class="bg-slate-800 border border-slate-700 rounded p-2 text-xs text-white">
-                            <input type="text" id="missingCaseYear_${idx}" value="${currentYear}" placeholder="السنة (مثال: 2026 أو 20ق)" class="bg-slate-800 border border-slate-700 rounded p-2 text-xs text-white">
+                            <input type="text" id="missingCaseNum_${idx}" value="${window.escapeHTML(c.draftNum || '')}" placeholder="رقم الدعوى (مثال: 748)" class="bg-slate-800 border border-slate-700 rounded p-2 text-xs text-white">
+                            <input type="text" id="missingCaseYear_${idx}" value="${window.escapeHTML(c.draftYear || String(currentYear))}" placeholder="السنة (مثال: 2026 أو 20ق)" class="bg-slate-800 border border-slate-700 rounded p-2 text-xs text-white">
                         </div>
                     </div>
                 `;
@@ -1064,7 +1675,16 @@
             document.getElementById('missingCaseNumbersModal').classList.remove('hidden');
         }
 
+        window.openBulkRepModal = function(caseId, role, partyIdx) {
+            window.captureMissingCaseDrafts();
+            window.activeRepTarget = { type: 'bulk', index: null, bulkCaseId: caseId, bulkRole: role, bulkPartyIdx: partyIdx, phoneOnly: false };
+            document.getElementById('repModalTitle').innerHTML = '<i class="fa-solid fa-address-book ml-1"></i> الدفتر (جهات الاتصال)';
+            document.getElementById('repModal').classList.remove('hidden');
+            window.filterRepSearch();
+        }
+
         window.removeMissingCaseFromQueue = function(caseId) {
+            window.captureMissingCaseDrafts();
             window.pendingBulkCases = (window.pendingBulkCases || []).filter(c => c.id !== caseId);
             window.missingCaseNumbersQueue = (window.missingCaseNumbersQueue || []).filter(c => c.id !== caseId);
 
@@ -1082,10 +1702,9 @@
         }
 
         window.applyMissingCaseNumbers = function() {
-            window.missingCaseNumbersQueue.forEach((c, idx) => {
-                const num = document.getElementById(`missingCaseNum_${idx}`)?.value.trim() || '';
-                const yr = document.getElementById(`missingCaseYear_${idx}`)?.value.trim() || '';
-                const formatted = window.formatCaseNumberDisplay(num, yr);
+            window.captureMissingCaseDrafts();
+            window.missingCaseNumbersQueue.forEach((c) => {
+                const formatted = window.formatCaseNumberDisplay(c.draftNum || '', c.draftYear || '');
                 c.caseNum = formatted || c.sourceFileName;
                 c.needsCaseNumber = false;
             });
@@ -1127,7 +1746,7 @@
                 document.getElementById('corporatePhonesList').innerHTML = sharedMissing.map((name, idx) => `
                     <div class="bg-slate-950 border border-slate-800 rounded p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div>
-                            <p class="text-xs font-bold text-amber-400">${name}</p>
+                            <p class="text-xs font-bold text-amber-400">${window.escapeHTML(name)}</p>
                             <p class="text-[10px] text-slate-400">وردت في ${corpCounts[name]} دعاوى مستوردة</p>
                         </div>
                         <input type="tel" id="corpPhone_${idx}" placeholder="رقم هاتف الممثل القانوني" class="bg-slate-800 border border-slate-700 rounded p-2 text-xs text-white w-full sm:w-52">
@@ -1176,6 +1795,7 @@
                     claimants: (c.claimants || []).map(p => ({ name: window.encrypt(p.name), phone: window.encrypt(p.phone || '') })),
                     defendants: (c.defendants || []).map(p => ({ name: window.encrypt(p.name), phone: window.encrypt(p.phone || '') })),
                     dateStr: c.dateStr,
+                    sessionDates: c.sessionDates || [c.dateStr],
                     dayStr: c.dayStr,
                     timeStr: c.timeStr,
                     secretaryName: c.secretaryName,
@@ -1183,10 +1803,14 @@
                     createdAt: c.createdAt,
                     notificationsSent: []
                 });
-                window.addPoints(0.5);
             });
 
-            window.saveDB();
+            window.addPoints(list.length * 0.5, false);
+            window.savePaths({
+                cases: window.db.cases,
+                representatives: window.db.representatives,
+                users: window.db.users
+            });
             window.logActivity('استيراد إكسيل مجمع', `تم استيراد ${list.length} قضية من ملفات إكسيل متعددة بجلسة ${list[0]?.dateStr || ''}`);
             window.pendingBulkCases = [];
             window.missingCaseNumbersQueue = [];
@@ -1195,77 +1819,259 @@
             window.renderCasesTable();
         }
 
-        window.renderCasesTable = function() {
-            const tbody = document.getElementById('casesTbody');
-            const search = (document.getElementById('searchCases').value || '').toLowerCase();
-            const cases = window.db.cases || [];
-            const canDelete = window.currentUser.role === 'مدير نظام' || window.currentUser.role === 'مدير إدارة';
-            
-            let filtered = [];
+        window.selectSessionFilter = function(sessionKey) {
+            window.activeSessionFilter = sessionKey || 'ALL';
+            window.renderCasesTable();
+        }
+
+        window.resetCaseFilters = function() {
+            const fu = document.getElementById('filterCaseUser');
+            const fd = document.getElementById('filterNextSessionDate');
+            const fp = document.getElementById('filterPartyNames');
+            const sc = document.getElementById('searchCases');
+            if (fu) fu.value = '';
+            if (fd) fd.value = '';
+            if (fp) fp.value = '';
+            if (sc) sc.value = '';
+            window.activeSessionFilter = 'ALL';
+            window.renderCasesTable();
+        }
+
+        window.getFilteredCasesForExport = function() {
+            const search = (document.getElementById('searchCases')?.value || '').toLowerCase();
+            const canManage = window.isAdminOrManager();
+            const filterUser = canManage ? (document.getElementById('filterCaseUser')?.value || '') : '';
+            const filterNextDate = canManage ? (document.getElementById('filterNextSessionDate')?.value || '') : '';
+            const filterParty = canManage ? (document.getElementById('filterPartyNames')?.value || '').trim().toLowerCase() : '';
+
+            let cases = (window.db.cases || []).filter(c => window.canUserViewCase(c, window.currentUser));
+
+            if (window.activeSessionFilter !== 'ALL') {
+                cases = cases.filter(c => window.getCaseSessionDates(c).includes(window.activeSessionFilter));
+            }
+            if (filterUser) {
+                cases = cases.filter(c => c.creator === filterUser || c.secretaryName === filterUser);
+            }
+            if (filterNextDate) {
+                cases = cases.filter(c => {
+                    const dates = window.getCaseSessionDates(c);
+                    return dates.some(d => {
+                        const iso = window.parseDDMMYYYYToISO(d);
+                        return iso && iso >= filterNextDate;
+                    });
+                });
+            }
+
+            const result = [];
             cases.forEach(c => {
-                c._claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
-                c._defendantsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
-                
+                const { claimants, defendants } = window.getCaseParties(c);
+                c._claimantsList = claimants;
+                c._defendantsList = defendants;
+
+                if (filterParty) {
+                    const partyMatch =
+                        claimants.some(cl => (cl.name || '').toLowerCase().includes(filterParty)) ||
+                        defendants.some(d => (d.name || '').toLowerCase().includes(filterParty));
+                    if (!partyMatch) return;
+                }
+
                 let matches = (c.caseNum || '').toLowerCase().includes(search);
-                c._claimantsList.forEach(cl => { if(cl.name.toLowerCase().includes(search) || cl.phone.includes(search)) matches = true; });
-                c._defendantsList.forEach(d => { if(d.name.toLowerCase().includes(search) || d.phone.includes(search)) matches = true; });
-                
-                if(c.notificationsSent) {
+                claimants.forEach(cl => { if((cl.name || '').toLowerCase().includes(search) || (cl.phone || '').includes(search)) matches = true; });
+                defendants.forEach(d => { if((d.name || '').toLowerCase().includes(search) || (d.phone || '').includes(search)) matches = true; });
+                if (c.notificationsSent) {
                     c.notificationsSent.forEach(n => {
                         if(n.verificationCode && n.verificationCode.toLowerCase().includes(search)) matches = true;
                     });
                 }
-
-                if(matches) filtered.push(c);
+                if (matches) result.push(c);
             });
 
-            if(filtered.length === 0) { tbody.innerHTML = '<tr><td colspan="5" class="p-6 text-center text-slate-500">لا يوجد قضايا مطابقة</td></tr>'; return; }
-            tbody.innerHTML = filtered.map(c => {
+            return result;
+        }
+
+        window.renderCasesTable = function() {
+            const tbody = document.getElementById('casesTbody');
+            const cases = (window.db.cases || []).filter(c => window.canUserViewCase(c, window.currentUser));
+            const canManage = window.isAdminOrManager();
+
+            const allSessionsSet = new Set();
+            cases.forEach(c => window.getCaseSessionDates(c).forEach(d => allSessionsSet.add(d)));
+            const sessions = Array.from(allSessionsSet).sort((a,b) => window.parseDDMMYYYYToISO(b).localeCompare(window.parseDDMMYYYYToISO(a)));
+
+            if (window.activeSessionFilter !== 'ALL' && !sessions.includes(window.activeSessionFilter)) {
+                window.activeSessionFilter = 'ALL';
+            }
+
+            const tabsEl = document.getElementById('sessionTabsBar');
+            if (tabsEl) {
+                tabsEl.innerHTML = `
+                    <button type="button" onclick="selectSessionFilter('ALL')" class="px-3 py-1.5 rounded-lg font-bold transition ${window.activeSessionFilter === 'ALL' ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}">الكل (${cases.length})</button>
+                    ${sessions.map(d => {
+                        const cnt = cases.filter(c => window.getCaseSessionDates(c).includes(d)).length;
+                        const active = window.activeSessionFilter === d;
+                        return `<button type="button" onclick="selectSessionFilter('${window.escapeHTML(d)}')" class="px-3 py-1.5 rounded-lg font-bold transition ${active ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}"><i class="fa-regular fa-calendar ml-1"></i> جلسة ${window.escapeHTML(d)} (${cnt})</button>`;
+                    }).join('')}
+                `;
+            }
+
+            const sessionCases = window.activeSessionFilter !== 'ALL'
+                ? cases.filter(c => window.getCaseSessionDates(c).includes(window.activeSessionFilter))
+                : cases;
+
+            const multiPanel = document.getElementById('sessionMultiCasePanel');
+            if (multiPanel) {
+                if (window.activeSessionFilter !== 'ALL') {
+                    const partyGroups = new Map();
+                    sessionCases.forEach(c => {
+                        const { claimants, defendants } = window.getCaseParties(c);
+                        [...claimants.map(p => ({...p, role: 'claimant'})), ...defendants.map(p => ({...p, role: 'defendant'}))].forEach(p => {
+                            const key = `${p.role}::${(p.name || '').trim()}`;
+                            if (!p.name) return;
+                            if (!partyGroups.has(key)) partyGroups.set(key, { name: p.name.trim(), role: p.role, phone: p.phone || '', caseIds: new Set() });
+                            const g = partyGroups.get(key);
+                            if (!g.phone && p.phone) g.phone = p.phone;
+                            g.caseIds.add(c.id);
+                        });
+                    });
+                    const repeated = Array.from(partyGroups.values()).filter(g => g.caseIds.size > 1);
+                    if (repeated.length > 0) {
+                        multiPanel.classList.remove('hidden');
+                        multiPanel.innerHTML = `
+                            <p class="text-xs font-bold text-amber-400 mb-2"><i class="fa-solid fa-layer-group ml-1"></i> أطراف لديها أكثر من قضية في جلسة ${window.escapeHTML(window.activeSessionFilter)} (إرسال مجمّع):</p>
+                            <div class="flex flex-wrap gap-2">
+                                ${repeated.map(g => {
+                                    const ids = Array.from(g.caseIds).join(',');
+                                    const hasPhone = Boolean((g.phone || '').trim());
+                                    const roleTag = g.role === 'defendant' ? 'مدعى عليه' : 'مدعي';
+                                    return `<button type="button" ${hasPhone ? `onclick="prepBulkWA('${encodeURIComponent(g.name)}', '${g.role}', '${encodeURIComponent(g.phone)}', '${window.escapeHTML(window.activeSessionFilter)}', '${window.escapeHTML(ids)}')"` : 'disabled'} class="${hasPhone ? 'bg-emerald-700 hover:bg-emerald-600 text-white' : 'bg-slate-800 text-slate-500 cursor-not-allowed'} text-[11px] font-bold px-3 py-1.5 rounded shadow transition"><i class="fa-brands fa-whatsapp ml-1"></i> ${window.escapeHTML(g.name)} (${roleTag} - ${g.caseIds.size} قضايا)${hasPhone ? '' : ' - بلا هاتف'}</button>`;
+                                }).join('')}
+                            </div>
+                        `;
+                    } else {
+                        multiPanel.classList.add('hidden');
+                    }
+                } else {
+                    multiPanel.classList.add('hidden');
+                }
+            }
+            
+            const filtered = window.getFilteredCasesForExport();
+            window.updateSelectedCasesUI();
+
+            const selectAllChk = document.getElementById('selectAllCasesChk');
+            if (selectAllChk) {
+                selectAllChk.checked = filtered.length > 0 && filtered.every(c => window.selectedCaseIds.has(c.id));
+            }
+
+            if(filtered.length === 0) { tbody.innerHTML = '<tr><td colspan="7" class="p-6 text-center text-slate-500">لا يوجد قضايا مطابقة</td></tr>'; return; }
+            tbody.innerHTML = filtered.map((c, rowIdx) => {
                 const sentCount = (c.notificationsSent || []).length;
+                const displayDate = window.activeSessionFilter !== 'ALL' ? window.activeSessionFilter : c.dateStr;
+                const isChecked = window.selectedCaseIds.has(c.id);
                 return `
                 <tr class="hover:bg-slate-800/60 transition-colors">
-                    <td class="p-3 font-bold text-amber-400 font-mono">${c.caseNum}</td>
-                    <td class="p-3 text-[11px]">${c._claimantsList.map(cl => `<div class="mb-1 text-slate-200 border-r-2 border-amber-500 pr-1">${cl.name}</div>`).join('')}</td>
-                    <td class="p-3 text-[11px]">${c._defendantsList.map(d => `<div class="mb-1 bg-slate-900 p-1 rounded border border-slate-700">${d.name}</div>`).join('')}</td>
-                    <td class="p-3 text-xs"><span class="bg-slate-900 px-2 py-1 rounded inline-block font-mono text-white">${c.dateStr}</span>${sentCount ? `<div class="text-[10px] text-emerald-400 mt-1">أُرسل (${sentCount})</div>` : ''}</td>
+                    <td class="p-3 text-center"><input type="checkbox" class="case-select-chk" value="${c.id}" ${isChecked ? 'checked' : ''} onchange="toggleCaseSelection('${c.id}', this.checked)"></td>
+                    <td class="p-3 font-mono text-slate-400 font-bold">${rowIdx + 1}</td>
+                    <td class="p-3 font-bold text-amber-400 font-mono">${window.escapeHTML(c.caseNum)}<div class="text-[10px] text-slate-400 font-sans font-normal">${window.escapeHTML(c.creator || '')}</div></td>
+                    <td class="p-3 text-[11px]">${c._claimantsList.map(cl => `<div class="mb-1 text-slate-200 border-r-2 border-amber-500 pr-1">${window.escapeHTML(cl.name)}</div>`).join('')}</td>
+                    <td class="p-3 text-[11px]">${c._defendantsList.map(d => `<div class="mb-1 bg-slate-900 p-1 rounded border border-slate-700">${window.escapeHTML(d.name)}</div>`).join('')}</td>
+                    <td class="p-3 text-xs"><span class="bg-slate-900 px-2 py-1 rounded inline-block font-mono text-white">${window.escapeHTML(displayDate)}</span>${sentCount ? `<div class="text-[10px] text-emerald-400 mt-1">أُرسل (${sentCount})</div>` : ''}</td>
                     <td class="p-3">
                         <div class="flex flex-wrap gap-1 justify-center items-center">
                             <button onclick="openCaseDetails('${c.id}')" class="bg-blue-600 hover:bg-blue-500 text-white text-[10px] px-2 py-1.5 rounded transition shadow">فتح التفاصيل</button>
                             ${c._claimantsList.map((cl, i) => {
                                 const hasPhone = Boolean((cl.phone || '').trim());
                                 const alreadySent = (c.notificationsSent || []).some(n => n.targetName === cl.name);
-                                if(!hasPhone) {
-                                    return `<button disabled title="لا يوجد رقم هاتف للمدعي ${cl.name}؛ أدخله من التفاصيل" class="bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed opacity-60 text-[10px] px-2 py-1.5 rounded"><i class="fa-brands fa-whatsapp"></i></button>`;
-                                }
-                                return `<button onclick="prepWA('${c.id}', 'claimant', ${i})" title="${alreadySent ? 'إعادة إرسال للمدعي ' : 'إرسال للمدعي '}${cl.name}" class="${alreadySent ? 'bg-amber-600 hover:bg-amber-500' : 'bg-teal-600 hover:bg-teal-500'} text-white text-[10px] px-2 py-1.5 rounded transition shadow"><i class="fa-brands fa-whatsapp"></i> ${alreadySent ? 'إعادة' : ''}</button>`;
+                                if(!hasPhone) return `<button disabled title="لا يوجد رقم هاتف للمدعي؛ أدخله من التفاصيل" class="bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed opacity-60 text-[10px] px-2 py-1.5 rounded"><i class="fa-brands fa-whatsapp"></i></button>`;
+                                return `<button onclick="prepWA('${c.id}', 'claimant', ${i})" title="${alreadySent ? 'إعادة إرسال للمدعي' : 'إرسال للمدعي'}" class="${alreadySent ? 'bg-amber-600 hover:bg-amber-500' : 'bg-teal-600 hover:bg-teal-500'} text-white text-[10px] px-2 py-1.5 rounded transition shadow"><i class="fa-brands fa-whatsapp"></i> ${alreadySent ? 'إعادة' : ''}</button>`;
                             }).join('')}
                             ${c._defendantsList.map((d, i) => {
                                 const hasPhone = Boolean((d.phone || '').trim());
                                 const alreadySent = (c.notificationsSent || []).some(n => n.targetName === d.name);
-                                if(!hasPhone) {
-                                    return `<button disabled title="لا يوجد رقم هاتف للمدعى عليه ${d.name}؛ أدخله من التفاصيل" class="bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed opacity-60 text-[10px] px-2 py-1.5 rounded"><i class="fa-brands fa-whatsapp"></i></button>`;
-                                }
-                                return `<button onclick="prepWA('${c.id}', 'defendant', ${i})" title="${alreadySent ? 'إعادة إرسال للمدعى عليه ' : 'إرسال للمدعى عليه '}${d.name}" class="${alreadySent ? 'bg-amber-600 hover:bg-amber-500' : 'bg-emerald-600 hover:bg-emerald-500'} text-white text-[10px] px-2 py-1.5 rounded transition shadow"><i class="fa-brands fa-whatsapp"></i> ${alreadySent ? 'إعادة' : ''}</button>`;
+                                if(!hasPhone) return `<button disabled title="لا يوجد رقم هاتف للمدعى عليه؛ أدخله من التفاصيل" class="bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed opacity-60 text-[10px] px-2 py-1.5 rounded"><i class="fa-brands fa-whatsapp"></i></button>`;
+                                return `<button onclick="prepWA('${c.id}', 'defendant', ${i})" title="${alreadySent ? 'إعادة إرسال للمدعى عليه' : 'إرسال للمدعى عليه'}" class="${alreadySent ? 'bg-amber-600 hover:bg-amber-500' : 'bg-emerald-600 hover:bg-emerald-500'} text-white text-[10px] px-2 py-1.5 rounded transition shadow"><i class="fa-brands fa-whatsapp"></i> ${alreadySent ? 'إعادة' : ''}</button>`;
                             }).join('')}
-                            ${canDelete ? `<button onclick="deleteCase('${c.id}')" title="حذف القضية للأرشيف" class="bg-rose-700 hover:bg-rose-600 text-white text-[10px] px-2 py-1.5 rounded transition shadow"><i class="fa-solid fa-trash-can"></i></button>` : ''}
+                            ${canManage ? `<button onclick="openTransferCaseModal('${c.id}')" title="نقل القضية لمستخدم آخر" class="bg-indigo-700 hover:bg-indigo-600 text-white text-[10px] px-2 py-1.5 rounded transition shadow"><i class="fa-solid fa-right-left"></i></button>` : ''}
+                            ${canManage ? `<button onclick="deleteCase('${c.id}')" title="حذف القضية للأرشيف" class="bg-rose-700 hover:bg-rose-600 text-white text-[10px] px-2 py-1.5 rounded transition shadow"><i class="fa-solid fa-trash-can"></i></button>` : ''}
                         </div>
                     </td>
                 </tr>`;
             }).join('');
         }
 
+        window.prepBulkWA = function(encodedName, role, encodedPhone, sessionDate, idsCsv) {
+            const name = decodeURIComponent(encodedName);
+            const phone = decodeURIComponent(encodedPhone);
+            const caseIds = idsCsv.split(',').filter(Boolean);
+            const cases = (window.db.cases || []).filter(c => caseIds.includes(c.id));
+            if (!cases.length) return;
+
+            const isDefendant = role === 'defendant';
+            const roleLabel = isDefendant ? 'مدعى عليه' : 'مدعي';
+            const caseLines = cases.map((c, idx) => `${idx + 1}- دعوى رقم (${c.caseNum}) — الساعة ${c.timeStr || '10:00 صباحاً'} — أمين السر: ${c.secretaryName || 'غير محدد'}`).join('\n');
+            const template = isDefendant
+                ? (window.db.msgBulkDefendantTemplate || defaultBulkDefendantTemplate)
+                : (window.db.msgBulkClaimantTemplate || defaultBulkClaimantTemplate);
+
+            const msg = template
+                .replace(/\[اسم الطرف\]/g, name)
+                .replace(/\[صفة الطرف\]/g, roleLabel)
+                .replace(/\[الجلسة\]/g, sessionDate)
+                .replace(/\[قائمة الدعاوى\]/g, caseLines)
+                .replace(/\[عدد القضايا\]/g, String(cases.length))
+                .replace(/\[رابط المحكمة\]/g, 'https://maps.app.goo.gl/Bp8cKHfzuBj5fniy7');
+
+            window.activeBulkWAContext = { name, phone, role, sessionDate, caseIds };
+            document.getElementById('bulkWaTitle').innerHTML = `<i class="fa-brands fa-whatsapp ml-1 text-emerald-400"></i> إرسال مجمّع إلى (${window.escapeHTML(roleLabel)}): ${window.escapeHTML(name)}`;
+            document.getElementById('bulkWaSubtitle').innerText = `الجلسة: ${sessionDate} — عدد القضايا: ${cases.length}`;
+            document.getElementById('bulkWaText').value = msg;
+            document.getElementById('bulkWaModal').classList.remove('hidden');
+        }
+
+        window.executeSendBulkWA = function() {
+            const ctx = window.activeBulkWAContext;
+            if (!ctx || !ctx.phone) return;
+            let cleanPhone = ctx.phone.replace(/[^0-9]/g, ''); if (cleanPhone.startsWith('01')) cleanPhone = '2' + cleanPhone;
+            const vCode = window.generateVerificationCode();
+            const text = document.getElementById('bulkWaText').value + `\n\n=== توثيق المحكمة ===\nكود التوثيق المرجعي: ${vCode}`;
+
+            (window.db.cases || []).forEach(c => {
+                if (ctx.caseIds.includes(c.id)) {
+                    if (!c.notificationsSent) c.notificationsSent = [];
+                    c.notificationsSent.push({
+                        type: ctx.role === 'defendant' ? 'رسالة مجمعة (مدعى عليه)' : 'رسالة مجمعة (مدعي)',
+                        targetName: ctx.name,
+                        targetPhone: window.encrypt(ctx.phone),
+                        sender: window.currentUser.fullName,
+                        verificationCode: vCode,
+                        date: new Date().toISOString()
+                    });
+                }
+            });
+
+            window.addPoints(1, false);
+            window.logActivity('إرسال واتساب مجمع', `رسالة مجمعة (${vCode}) لجلسة ${ctx.sessionDate} باسم ${ctx.name} (${ctx.caseIds.length} قضايا)`);
+            window.savePaths({ cases: window.db.cases, users: window.db.users });
+            window.closeModal('bulkWaModal');
+            window.renderCasesTable();
+            window.open(`https://wa.me/${cleanPhone}?text=${encodeURIComponent(text)}`, '_blank');
+        }
+
         window.deleteCase = function(id) {
-            if(!confirm('تحذير: هل أنت متأكد من حذف هذه الدعوى؟\nسيتم نقل الدعوى للأرشيف السري، وخصم نقطة الإدخال ونقاط الرسائل المُرسلة منها.')) return;
+            if (!window.isAdminOrManager()) { window.showToast('غير مسموح بالحذف.', 'error'); return; }
+            if(!confirm('تحذير: هل أنت متأكد من حذف هذه الدعوى؟\nسيتم نقل الدعوى للأرشيف السري، وخصم نقاط الإدخال والرسائل المرتبطة بها.')) return;
             const cIdx = window.db.cases.findIndex(x => x.id === id);
             if(cIdx > -1) {
                 const c = window.db.cases[cIdx];
                 const u = window.db.users.find(usr => usr.fullName === c.creator);
-                if(u && u.points > 0 && u.role !== 'مدير نظام') u.points--;
+                if(u && (u.points || 0) > 0 && u.role !== 'مدير نظام') u.points = Math.max(0, Number(((u.points || 0) - 1).toFixed(2)));
 
                 if (c.notificationsSent && c.notificationsSent.length > 0) {
                     c.notificationsSent.forEach(notification => {
                         const senderUser = window.db.users.find(usr => usr.fullName === notification.sender);
-                        if (senderUser && senderUser.points > 0 && senderUser.role !== 'مدير نظام') senderUser.points--;
+                        if (senderUser && (senderUser.points || 0) > 0 && senderUser.role !== 'مدير نظام') {
+                            senderUser.points = Math.max(0, Number(((senderUser.points || 0) - 1).toFixed(2)));
+                        }
                     });
                 }
 
@@ -1274,53 +2080,67 @@
                 window.db.deletedCases.unshift(c);
                 window.db.cases.splice(cIdx, 1);
                 window.logActivity('حذف دعوى (خصم نقاط)', `تم حذف القضية رقم ${c.caseNum} للأرشيف`);
-                window.saveDB(); window.renderCasesTable(); window.updateUserPointsDisplay();
+                window.savePaths({ cases: window.db.cases, deletedCases: window.db.deletedCases, users: window.db.users });
+                window.selectedCaseIds.delete(id);
+                window.renderCasesTable(); window.updateUserPointsDisplay();
             }
         }
 
         window.openCaseDetails = function(id) {
-            const c = window.db.cases.find(x => x.id === id); if(!c) return;
+            const c = window.db.cases.find(x => x.id === id);
+            if(!c || !window.canUserViewCase(c, window.currentUser)) return;
+            window.currentDetailCaseId = id;
             window.switchTab('caseDetails');
             const cont = document.getElementById('caseDetailsContent');
             const isSec = window.currentUser.role === 'أمين سر';
+            const canTransfer = window.isAdminOrManager();
             
-            c._claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
-            c._defendantsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
+            const { claimants, defendants } = window.getCaseParties(c);
+            c._claimantsList = claimants;
+            c._defendantsList = defendants;
             
             let historyHTML = (window.db.activities || []).filter(a => (a.details || '').includes(c.caseNum)).map(a => `
                 <div class="border-b border-slate-800 py-2 text-xs">
-                    <span class="text-amber-400 font-bold">${a.userFullName}</span> <span class="text-slate-400 text-[10px] font-mono mx-2">${a.cairoTime}</span><br>
-                    <span class="text-white">${a.type}: ${a.details}</span>
+                    <span class="text-amber-400 font-bold">${window.escapeHTML(a.userFullName)}</span> <span class="text-slate-400 text-[10px] font-mono mx-2">${window.escapeHTML(a.cairoTime)}</span><br>
+                    <span class="text-white">${window.escapeHTML(a.type)}: ${window.escapeHTML(a.details)}</span>
                 </div>
             `).join('');
             if(!historyHTML) historyHTML = '<p class="text-slate-500 text-xs py-2">لا يوجد عمليات مسجلة</p>';
 
-            let notifsHTML = (c.notificationsSent || []).map(n => `<div class="bg-slate-900 border border-slate-700 p-2 mb-2 rounded text-[10px]"><span class="text-emerald-400 font-bold">✓ ${n.type} لـ ${n.targetName || 'طرف'}</span><br>كود التوثيق (الرقم المسلسل): <span class="text-amber-500 font-mono font-bold">${n.verificationCode}</span><br><span class="text-slate-500">أرسلها: ${n.sender} - ${new Date(n.date).toLocaleString('ar-EG')}</span></div>`).join('');
+            let notifsHTML = (c.notificationsSent || []).map(n => `<div class="bg-slate-900 border border-slate-700 p-2 mb-2 rounded text-[10px]"><span class="text-emerald-400 font-bold">✓ ${window.escapeHTML(n.type)} لـ ${window.escapeHTML(n.targetName || 'طرف')}</span><br>كود التوثيق (الرقم المسلسل): <span class="text-amber-500 font-mono font-bold">${window.escapeHTML(n.verificationCode)}</span><br><span class="text-slate-500">أرسلها: ${window.escapeHTML(n.sender)} - ${new Date(n.date).toLocaleString('ar-EG')}</span></div>`).join('');
             if(!notifsHTML) notifsHTML = '<p class="text-slate-500 text-xs py-2">لم تُرسل رسائل بعد</p>';
 
             cont.innerHTML = `
-                <div class="flex justify-between items-center mb-4"><h2 class="text-lg font-bold text-amber-400">تفاصيل الدعوى ${c.caseNum}</h2><button onclick="switchTab('cases')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-arrow-right"></i> عودة للقائمة</button></div>
+                <div class="flex flex-wrap justify-between items-center gap-2 mb-4">
+                    <h2 class="text-lg font-bold text-amber-400">تفاصيل الدعوى ${window.escapeHTML(c.caseNum)} <span class="text-xs text-slate-400 font-normal">(المدخل: ${window.escapeHTML(c.creator || 'غير محدد')})</span></h2>
+                    <div class="flex items-center gap-3">
+                        ${canTransfer ? `<button onclick="openTransferCaseModal('${c.id}')" class="bg-indigo-700 hover:bg-indigo-600 text-white text-xs font-bold px-3 py-1.5 rounded shadow"><i class="fa-solid fa-right-left ml-1"></i> نقل القضية</button>` : ''}
+                        <button onclick="switchTab('cases')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-arrow-right"></i> عودة للقائمة</button>
+                    </div>
+                </div>
                 <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
                     <div class="lg:col-span-2 space-y-6">
                         <div class="bg-slate-900 border border-slate-800 rounded-xl p-6 shadow-xl">
                             <h3 class="text-sm font-bold text-slate-200 mb-4 border-b border-slate-800 pb-2"><i class="fa-solid fa-pen-to-square"></i> بيانات الدعوى الجوهرية</h3>
                             <form onsubmit="updateCaseDetails(event, '${id}')" class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-                                <div><label class="block text-slate-300 mb-1">تاريخ الجلسة</label><input type="text" id="detDate" value="${c.dateStr}" class="w-full bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''} placeholder="مثال: 15/10/2026"></div>
-                                <div><label class="block text-slate-300 mb-1">وقت الجلسة</label><input type="text" id="detTime" value="${c.timeStr}" class="w-full bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}></div>
+                                <div><label class="block text-slate-300 mb-1">تاريخ الجلسة</label><input type="text" id="detDate" value="${window.escapeHTML(c.dateStr)}" class="w-full bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''} placeholder="مثال: 15/10/2026"></div>
+                                <div><label class="block text-slate-300 mb-1">وقت الجلسة</label><input type="text" id="detTime" value="${window.escapeHTML(c.timeStr)}" class="w-full bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}></div>
                                 
                                 <div class="md:col-span-2 border-t border-slate-800 pt-4"><h4 class="block text-slate-300 mb-2 font-bold text-amber-500">المدعين</h4>
                                     ${c._claimantsList.map((cl, i) => `
-                                        <div class="flex gap-2 mb-2">
-                                            <input type="text" id="detCName_${i}" value="${cl.name}" class="w-1/2 bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}>
-                                            <input type="text" id="detCPhone_${i}" value="${cl.phone}" placeholder="رقم الهاتف (اختياري)" class="w-1/2 bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}>
+                                        <div class="flex flex-wrap sm:flex-nowrap gap-2 mb-2 items-center">
+                                            <input type="text" id="detCName_${i}" value="${window.escapeHTML(cl.name)}" class="w-full sm:w-5/12 bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}>
+                                            <input type="text" id="detCPhone_${i}" value="${window.escapeHTML(cl.phone)}" placeholder="رقم الهاتف (اختياري)" class="w-full sm:w-5/12 bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}>
+                                            ${!isSec ? `<button type="button" onclick="openDetailRepPhoneModal('detCPhone_${i}', '${window.escapeHTML(cl.name)}')" class="bg-slate-800 hover:bg-amber-600/30 text-amber-300 border border-amber-500/30 px-2.5 py-2 rounded text-[11px] whitespace-nowrap" title="بحث في الممثلين وتحديث الهاتف فقط"><i class="fa-solid fa-address-book"></i> الممثلون</button>` : ''}
                                         </div>
                                     `).join('')}
                                 </div>
                                 <div class="md:col-span-2"><h4 class="block text-slate-300 mb-2 font-bold text-amber-500">المدعى عليهم</h4>
                                     ${c._defendantsList.map((d, i) => `
-                                        <div class="flex gap-2 mb-2">
-                                            <input type="text" id="detDName_${i}" value="${d.name}" class="w-1/2 bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}>
-                                            <input type="text" id="detDPhone_${i}" value="${d.phone}" placeholder="رقم الهاتف (اختياري)" class="w-1/2 bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}>
+                                        <div class="flex flex-wrap sm:flex-nowrap gap-2 mb-2 items-center">
+                                            <input type="text" id="detDName_${i}" value="${window.escapeHTML(d.name)}" class="w-full sm:w-5/12 bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}>
+                                            <input type="text" id="detDPhone_${i}" value="${window.escapeHTML(d.phone)}" placeholder="رقم الهاتف (اختياري)" class="w-full sm:w-5/12 bg-slate-800 rounded p-2 text-white" ${isSec ? 'disabled' : ''}>
+                                            ${!isSec ? `<button type="button" onclick="openDetailRepPhoneModal('detDPhone_${i}', '${window.escapeHTML(d.name)}')" class="bg-slate-800 hover:bg-amber-600/30 text-amber-300 border border-amber-500/30 px-2.5 py-2 rounded text-[11px] whitespace-nowrap" title="بحث في الممثلين وتحديث الهاتف فقط"><i class="fa-solid fa-address-book"></i> الممثلون</button>` : ''}
                                         </div>
                                     `).join('')}
                                 </div>
@@ -1332,11 +2152,11 @@
                             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                                 ${c._claimantsList.map((cl, i) => {
                                     const wasSent = (c.notificationsSent || []).some(n => n.targetName === cl.name);
-                                    return `<button onclick="prepWA('${c.id}', 'claimant', ${i})" class="${wasSent ? 'bg-amber-700 hover:bg-amber-600' : 'bg-teal-700 hover:bg-teal-600'} text-white text-xs font-bold py-3 rounded shadow transition-colors"><i class="fa-brands fa-whatsapp ml-1"></i> ${wasSent ? 'إعادة إرسال' : 'إرسال'} للمدعي (${cl.name.split(' ')[0]})</button>`;
+                                    return `<button onclick="prepWA('${c.id}', 'claimant', ${i})" class="${wasSent ? 'bg-amber-700 hover:bg-amber-600' : 'bg-teal-700 hover:bg-teal-600'} text-white text-xs font-bold py-3 rounded shadow transition-colors"><i class="fa-brands fa-whatsapp ml-1"></i> ${wasSent ? 'إعادة إرسال' : 'إرسال'} للمدعي (${window.escapeHTML(cl.name.split(' ')[0])})</button>`;
                                 }).join('')}
                                 ${c._defendantsList.map((d, i) => {
                                     const wasSent = (c.notificationsSent || []).some(n => n.targetName === d.name);
-                                    return `<button onclick="prepWA('${c.id}', 'defendant', ${i})" class="${wasSent ? 'bg-amber-700 hover:bg-amber-600' : 'bg-emerald-700 hover:bg-emerald-600'} text-white text-xs font-bold py-3 rounded shadow transition-colors"><i class="fa-brands fa-whatsapp ml-1"></i> ${wasSent ? 'إعادة إرسال' : 'إرسال'} لـ (${d.name.split(' ')[0]})</button>`;
+                                    return `<button onclick="prepWA('${c.id}', 'defendant', ${i})" class="${wasSent ? 'bg-amber-700 hover:bg-amber-600' : 'bg-emerald-700 hover:bg-emerald-600'} text-white text-xs font-bold py-3 rounded shadow transition-colors"><i class="fa-brands fa-whatsapp ml-1"></i> ${wasSent ? 'إعادة إرسال' : 'إرسال'} لـ (${window.escapeHTML(d.name.split(' ')[0])})</button>`;
                                 }).join('')}
                             </div>
                         </div>
@@ -1355,16 +2175,29 @@
             `;
         }
 
+        window.openDetailRepPhoneModal = function(phoneInputId, partyName) {
+            window.activeRepTarget = { type: 'detail_phone', phoneInputId, bulkCaseId: null, bulkRole: null, bulkPartyIdx: null, phoneOnly: true };
+            document.getElementById('repModalTitle').innerHTML = `<i class="fa-solid fa-address-book ml-1"></i> اختيار هاتف ممثل للطرف: ${window.escapeHTML(partyName)}`;
+            const searchEl = document.getElementById('repSearch');
+            searchEl.value = partyName || '';
+            document.getElementById('repModal').classList.remove('hidden');
+            window.filterRepSearch();
+        }
+
         window.updateCaseDetails = function(e, id) {
             e.preventDefault();
-            const c = window.db.cases.find(x => x.id === id); if(!c) return;
+            const cIdx = window.db.cases.findIndex(x => x.id === id); if(cIdx === -1) return;
+            const c = window.db.cases[cIdx];
             c.dateStr = document.getElementById('detDate').value.trim();
             c.timeStr = document.getElementById('detTime').value.trim();
             const iso = window.parseDDMMYYYYToISO(c.dateStr);
             if(iso) c.dayStr = window.getDayNameFromDate(iso);
+            const dates = new Set(window.getCaseSessionDates(c));
+            if(c.dateStr) dates.add(c.dateStr);
+            c.sessionDates = Array.from(dates);
             
-            const claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
-            c.claimants = claimantsList.map((cl, i) => {
+            const { claimants, defendants } = window.getCaseParties(c);
+            c.claimants = claimants.map((cl, i) => {
                 const nameEl = document.getElementById(`detCName_${i}`);
                 const phoneEl = document.getElementById(`detCPhone_${i}`);
                 return {
@@ -1374,8 +2207,7 @@
             });
             delete c.claimant; delete c.claimantPhone;
 
-            const defsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
-            c.defendants = defsList.map((d, i) => {
+            c.defendants = defendants.map((d, i) => {
                 const nameEl = document.getElementById(`detDName_${i}`);
                 const phoneEl = document.getElementById(`detDPhone_${i}`);
                 return {
@@ -1386,7 +2218,8 @@
             delete c.defendant; delete c.defendantPhone;
             
             window.logActivity('تعديل قضية', `تعديل بيانات القضية ${c.caseNum}`);
-            window.saveDB(); alert('تم حفظ التعديلات بنجاح'); window.openCaseDetails(id);
+            window.savePaths({ [`cases/${cIdx}`]: c });
+            alert('تم حفظ التعديلات بنجاح'); window.openCaseDetails(id);
         }
 
         window.buildWAFirstMessage = function(c, targetType, targetName, claimantsList, defsList) {
@@ -1402,6 +2235,7 @@
                 .replace(/\[التاريخ\]/g, c.dateStr || '')
                 .replace(/\[الساعة\]/g, c.timeStr || '')
                 .replace(/\[اسم أمين السر\]/g, c.secretaryName || 'غير محدد')
+                .replace(/\[رابط المحكمة\]/g, 'https://maps.app.goo.gl/Bp8cKHfzuBj5fniy7')
                 + "\n\nموقع المحكمة: https://maps.app.goo.gl/Bp8cKHfzuBj5fniy7";
         }
 
@@ -1409,9 +2243,7 @@
             const c = window.db.cases.find(x => x.id === caseId);
             if(!c) return;
             let targetName = '', targetPhone = '';
-            
-            let claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
-            let defsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
+            const { claimants: claimantsList, defendants: defsList } = window.getCaseParties(c);
             
             if(targetType === 'claimant') { targetName = claimantsList[targetIndex]?.name || ''; targetPhone = claimantsList[targetIndex]?.phone || ''; }
             else { targetName = defsList[targetIndex]?.name || ''; targetPhone = defsList[targetIndex]?.phone || ''; }
@@ -1419,11 +2251,11 @@
             window.activeWhatsappContext = { caseId, targetType, targetIndex, targetName, targetPhone };
             const wasSent = (c.notificationsSent || []).some(n => n.targetName === targetName);
             
-            document.getElementById('waTitle').innerHTML = `<i class="fa-brands fa-whatsapp ml-1 text-emerald-400"></i> ${wasSent ? 'إعادة إرسال إلى' : 'إرسال إلى'}: ${targetName} (${c.caseNum})`;
+            document.getElementById('waTitle').innerHTML = `<i class="fa-brands fa-whatsapp ml-1 text-emerald-400"></i> ${wasSent ? 'إعادة إرسال إلى' : 'إرسال إلى'}: ${window.escapeHTML(targetName)} (${window.escapeHTML(c.caseNum)})`;
             document.getElementById('waSendBtn1').innerHTML = `<i class="fa-regular fa-paper-plane ml-1"></i> ${wasSent ? 'إعادة إرسال الإخطار' : 'إرسال الإخطار'}`;
 
             const warnEl = document.getElementById('waPastDateWarning');
-            if(window.isCaseDatePast(c.dateStr)) {
+            if(window.isCaseDatePast(c.dateStr) || wasSent) {
                 warnEl.classList.remove('hidden');
                 document.getElementById('waNewDate').min = new Date().toISOString().split('T')[0];
             } else {
@@ -1442,21 +2274,26 @@
             if(window.isPastDate(newDate)) { alert('لا يمكن اختيار تاريخ سابق لتاريخ اليوم.'); return; }
 
             const ctx = window.activeWhatsappContext;
-            const c = window.db.cases.find(x => x.id === ctx.caseId);
-            if(!c) return;
+            const cIdx = window.db.cases.findIndex(x => x.id === ctx.caseId);
+            if(cIdx === -1) return;
+            const c = window.db.cases[cIdx];
 
             c.dateStr = window.formatDateDDMMYYYY(newDate);
+            const dates = new Set(window.getCaseSessionDates(c));
+            dates.add(c.dateStr);
+            c.sessionDates = Array.from(dates);
             c.dayStr = window.getDayNameFromDate(newDate);
             c.timeStr = window.formatArabicTime(newTime);
             window.logActivity('تحديث موعد جلسة', `تحديث موعد القضية ${c.caseNum} إلى ${c.dateStr} (${c.timeStr})`);
-            window.saveDB();
+            window.savePaths({ [`cases/${cIdx}`]: c });
 
             document.getElementById('waPastDateWarning').classList.add('hidden');
             window.prepWA(ctx.caseId, ctx.targetType, ctx.targetIndex);
         }
 
         window.executeSendWA = function(msgNum) {
-            const c = window.db.cases.find(x => x.id === window.activeWhatsappContext.caseId);
+            const cIdx = window.db.cases.findIndex(x => x.id === window.activeWhatsappContext.caseId);
+            const c = window.db.cases[cIdx];
             const ctx = window.activeWhatsappContext;
             if(!c || !ctx) return;
             if(!ctx.targetPhone) { alert('لا يوجد رقم هاتف مسجل لهذا الطرف؛ يمكنك إضافته من تفاصيل الدعوى.'); return; }
@@ -1468,12 +2305,16 @@
             text += `\n\n=== توثيق المحكمة ===\nكود التوثيق المرجعي: ${vCode}`;
             
             const isResend = (c.notificationsSent || []).some(n => n.targetName === ctx.targetName);
+            const dates = new Set(window.getCaseSessionDates(c));
+            if(c.dateStr) dates.add(c.dateStr);
+            c.sessionDates = Array.from(dates);
             if(!c.notificationsSent) c.notificationsSent = [];
             c.notificationsSent.push({ type: msgNum === 1 ? (isResend ? 'إعادة إرسال رسالة أولى' : 'رسالة أولى') : 'توعوية', targetName: ctx.targetName, targetPhone: window.encrypt(ctx.targetPhone), sender: window.currentUser.fullName, verificationCode: vCode, date: new Date().toISOString() });
             
-            window.addPoints(1);
+            window.addPoints(1, false);
             window.logActivity(isResend ? 'إعادة إرسال واتساب' : 'إرسال واتساب', `رسالة (${vCode}) للقضية ${c.caseNum} باسم ${ctx.targetName}`);
-            window.saveDB(); window.closeModal('waModal'); 
+            window.savePaths({ [`cases/${cIdx}`]: c, users: window.db.users });
+            window.closeModal('waModal'); 
             if(window.activeTab === 'caseDetails') window.openCaseDetails(c.id);
             else window.renderCasesTable();
             window.open(`https://wa.me/${cleanPhone}?text=${encodeURIComponent(text)}`, '_blank');
@@ -1490,19 +2331,31 @@
         
         window.restoreDB = function(e) {
             if(window.currentUser?.role !== 'مدير نظام') return;
-            if(!confirm("تحذير خطير: استعادة النسخة الاحتياطية ستمسح كافة البيانات الحالية. هل أنت متأكد؟")) return;
+            if(!confirm("تحذير خطير: استعادة النسخة الاحتياطية ستمسح كافة البيانات الحالية. هل أنت متأكد؟")) { e.target.value = ''; return; }
             const file = e.target.files[0]; if(!file) return;
             const reader = new FileReader();
             reader.onload = function(evt) {
                 try {
                     const importedData = JSON.parse(evt.target.result);
-                    if(importedData && Array.isArray(importedData.users)) {
-                        window.db = importedData; window.saveDB();
+                    if(importedData && typeof importedData === 'object' && Array.isArray(importedData.users) && Array.isArray(importedData.cases)) {
+                        window.db = {
+                            ...structuredClone(defaultDB),
+                            ...importedData,
+                            users: importedData.users,
+                            cases: importedData.cases,
+                            deletedCases: Array.isArray(importedData.deletedCases) ? importedData.deletedCases : [],
+                            duplicateReviews: Array.isArray(importedData.duplicateReviews) ? importedData.duplicateReviews : [],
+                            representatives: Array.isArray(importedData.representatives) ? importedData.representatives : [],
+                            schedules: Array.isArray(importedData.schedules) ? importedData.schedules : [],
+                            activities: Array.isArray(importedData.activities) ? importedData.activities : []
+                        };
+                        window.saveDB();
                         window.logSystemActivity('استعادة بيانات', 'استعادة قاعدة البيانات بواسطة المدير', window.currentUser.fullName, window.currentUser.role);
                         alert("تمت استعادة البيانات بنجاح. سيتم إعادة تحميل النظام.");
                         setTimeout(() => location.reload(), 1000);
-                    } else { alert("ملف غير صالح."); }
+                    } else { alert("ملف غير صالح أو يفتقد للحقول الأساسية."); }
                 } catch(err) { alert("حدث خطأ أثناء قراءة الملف."); }
+                e.target.value = '';
             };
             reader.readAsText(file);
         }
@@ -1514,18 +2367,14 @@
             const tDate = document.getElementById('dashTo').value; 
             const usr = document.getElementById('dashUser').value;
             
-            let cFilter = window.db.cases || [];
-            if(fDate) cFilter = cFilter.filter(c => { const parts = (c.dateStr || '').split('/'); if (parts.length !== 3) return false; return new Date(`${parts[2]}-${parts[1]}-${parts[0]}`) >= new Date(fDate); });
-            if(tDate) cFilter = cFilter.filter(c => { const parts = (c.dateStr || '').split('/'); if (parts.length !== 3) return false; return new Date(`${parts[2]}-${parts[1]}-${parts[0]}`) <= new Date(tDate + 'T23:59:59'); });
+            let cFilter = (window.db.cases || []).filter(c => window.canUserViewCase(c, window.currentUser));
+            if(fDate) cFilter = cFilter.filter(c => { const iso = window.parseDDMMYYYYToISO(c.dateStr); return iso && iso >= fDate; });
+            if(tDate) cFilter = cFilter.filter(c => { const iso = window.parseDDMMYYYYToISO(c.dateStr); return iso && iso <= tDate; });
             if(usr) cFilter = cFilter.filter(c => c.creator === usr);
 
             document.getElementById('dashTotalCases').innerText = cFilter.length;
             let tMsg = 0; 
-            cFilter.forEach(c => { 
-                if(c.notificationsSent) {
-                    tMsg += usr ? c.notificationsSent.filter(n => n.sender === usr).length : c.notificationsSent.length; 
-                }
-            });
+            cFilter.forEach(c => { if(c.notificationsSent) tMsg += usr ? c.notificationsSent.filter(n => n.sender === usr).length : c.notificationsSent.length; });
             document.getElementById('dashTotalMsgs').innerText = tMsg;
             const mC = cFilter.filter(c => (c.dateStr || '').includes(String(new Date().getMonth()+1).padStart(2,'0')+'/'+new Date().getFullYear())).length;
             document.getElementById('dashMonthCases').innerText = mC;
@@ -1551,31 +2400,29 @@
         window.handleSaveSchedule = function(e) { 
             e.preventDefault(); 
             if(!window.db.schedules) window.db.schedules = []; 
-            window.db.schedules.push({ id: Date.now(), day: document.getElementById('schDay').value, judge: document.getElementById('schJudge').value, sec: document.getElementById('schSec').value }); 
-            window.saveDB(); 
+            window.db.schedules.push({ id: 'sch_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), day: document.getElementById('schDay').value, judge: document.getElementById('schJudge').value, sec: document.getElementById('schSec').value }); 
+            window.savePaths({ schedules: window.db.schedules }); 
             window.logActivity('تحديث جدول', `تم إضافة مهمة للجدول في يوم ${document.getElementById('schDay').value}`);
             window.renderScheduleTable(); 
         }
 
         window.renderScheduleTable = function() {
             let mySch = window.db.schedules || [];
-            if (window.currentUser.role !== 'مدير إدارة' && window.currentUser.role !== 'مدير نظام') {
-                mySch = mySch.filter(s => s.judge === window.currentUser.fullName || s.sec === window.currentUser.fullName);
-            }
+            if (!window.isAdminOrManager()) mySch = mySch.filter(s => s.judge === window.currentUser.fullName || s.sec === window.currentUser.fullName);
             const tb = document.getElementById('schTbody');
             if(mySch.length === 0) { tb.innerHTML = '<tr><td colspan="4" class="p-4 text-center text-slate-500">لا يوجد جداول معتمدة لك</td></tr>'; return; }
             
             tb.innerHTML = mySch.map(s => `
                 <tr class="hover:bg-slate-800/60">
-                    <td class="p-3 font-bold text-amber-400">${s.day}</td>
-                    <td class="p-3">${s.judge}</td>
-                    <td class="p-3">${s.sec}</td>
+                    <td class="p-3 font-bold text-amber-400">${window.escapeHTML(s.day)}</td>
+                    <td class="p-3">${window.escapeHTML(s.judge)}</td>
+                    <td class="p-3">${window.escapeHTML(s.sec)}</td>
                     <td class="p-3 text-center">
-                        ${(window.currentUser.role === 'مدير إدارة' || window.currentUser.role === 'مدير نظام') ? `<button onclick="deleteSch(${s.id})" class="bg-rose-900/50 hover:bg-rose-700 text-rose-300 hover:text-white border border-rose-800 text-[10px] px-2 py-1.5 rounded transition-colors shadow"><i class="fa-solid fa-trash-can"></i> حذف</button>` : '<i class="fa-solid fa-lock text-slate-600"></i>'}
+                        ${window.isAdminOrManager() ? `<button onclick="deleteSch('${window.escapeHTML(s.id)}')" class="bg-rose-900/50 hover:bg-rose-700 text-rose-300 hover:text-white border border-rose-800 text-[10px] px-2 py-1.5 rounded transition-colors shadow"><i class="fa-solid fa-trash-can"></i> حذف</button>` : '<i class="fa-solid fa-lock text-slate-600"></i>'}
                     </td>
                 </tr>`).join('');
         }
-        window.deleteSch = function(id) { if(confirm("هل أنت متأكد من الحذف من الجدول؟")) { window.db.schedules = window.db.schedules.filter(x=>x.id!==id); window.saveDB(); window.renderScheduleTable(); } }
+        window.deleteSch = function(id) { if(confirm("هل أنت متأكد من الحذف من الجدول؟")) { window.db.schedules = window.db.schedules.filter(x=>String(x.id)!==String(id)); window.savePaths({ schedules: window.db.schedules }); window.renderScheduleTable(); } }
 
         window.renderActivityTable = function() {
             const fDate = document.getElementById('actFrom').value; const tDate = document.getElementById('actTo').value; const usr = document.getElementById('actUser').value;
@@ -1590,10 +2437,10 @@
             
             tb.innerHTML = aFilter.slice(0, 100).map(a => `
                 <tr class="hover:bg-slate-800/60 ${a.isHidden ? 'opacity-50' : ''}">
-                    <td class="p-3 font-mono text-[10px] text-slate-400">${a.cairoTime}</td>
-                    <td class="p-3 text-amber-400">${a.userFullName}</td>
-                    <td class="p-3">${a.isHidden ? `<span class="text-rose-400 line-through">${a.type}: ${a.details}</span><br><span class="text-[9px] text-slate-500">تم الإخفاء بواسطة: ${a.hiddenByFullName || ''}</span>` : `${a.type}: ${a.details}`}</td>
-                    <td class="p-3 text-center font-mono text-emerald-400 text-xs">${a.ip || 'غير متوفر'}</td>
+                    <td class="p-3 font-mono text-[10px] text-slate-400">${window.escapeHTML(a.cairoTime)}</td>
+                    <td class="p-3 text-amber-400">${window.escapeHTML(a.userFullName)}</td>
+                    <td class="p-3">${a.isHidden ? `<span class="text-rose-400 line-through">${window.escapeHTML(a.type)}: ${window.escapeHTML(a.details)}</span><br><span class="text-[9px] text-slate-500">تم الإخفاء بواسطة: ${window.escapeHTML(a.hiddenByFullName || '')}</span>` : `${window.escapeHTML(a.type)}: ${window.escapeHTML(a.details)}`}</td>
+                    <td class="p-3 text-center font-mono text-emerald-400 text-xs">${window.escapeHTML(a.ip || 'غير متوفر')}</td>
                     <td class="p-3 text-center">
                         <button onclick="toggleActivityVisibility('${a.id}')" class="${a.isHidden ? 'text-emerald-400' : 'text-slate-500'} hover:text-white transition"><i class="fa-solid ${a.isHidden ? 'fa-eye' : 'fa-eye-slash'}"></i></button>
                     </td>
@@ -1601,30 +2448,32 @@
         }
 
         window.toggleActivityVisibility = function(id) {
-            const a = window.db.activities.find(x => x.id === id);
-            if(a) { a.isHidden = !a.isHidden; a.hiddenByFullName = a.isHidden ? window.currentUser.fullName : null; window.saveDB(); window.renderActivityTable(); }
+            const aIdx = window.db.activities.findIndex(x => x.id === id);
+            if(aIdx > -1) {
+                const a = window.db.activities[aIdx];
+                a.isHidden = !a.isHidden;
+                a.hiddenByFullName = a.isHidden ? window.currentUser.fullName : null;
+                window.savePaths({ [`activities/${aIdx}`]: a });
+                window.renderActivityTable();
+            }
         }
 
         window.renderDeletedTable = function() {
             const tb = document.getElementById('deletedTbody');
             const cases = window.db.deletedCases || [];
-            const canDeleteForever = window.currentUser.role === 'مدير نظام' || window.currentUser.role === 'مدير إدارة';
+            const canDeleteForever = window.isAdminOrManager();
             const clearAllBtn = document.getElementById('clearAllDeletedBtn');
-            if(clearAllBtn) {
-                clearAllBtn.classList.toggle('hidden', !(canDeleteForever && cases.length > 0));
-            }
+            if(clearAllBtn) clearAllBtn.classList.toggle('hidden', !(canDeleteForever && cases.length > 0));
             
             if(cases.length === 0) { tb.innerHTML = '<tr><td colspan="5" class="p-6 text-center text-slate-500">الأرشيف فارغ</td></tr>'; return; }
             tb.innerHTML = cases.map(c => {
-                let claimantsList = c.claimants ? c.claimants.map(cl => ({name: window.decrypt(cl.name), phone: window.decrypt(cl.phone)})) : (c.claimant ? [{name: window.decrypt(c.claimant), phone: window.decrypt(c.claimantPhone)}] : []);
-                let defsList = c.defendants ? c.defendants.map(d => ({name: window.decrypt(d.name), phone: window.decrypt(d.phone)})) : (c.defendant ? [{name: window.decrypt(c.defendant), phone: window.decrypt(c.defendantPhone)}] : []);
-                
+                const { claimants, defendants } = window.getCaseParties(c);
                 return `
                 <tr class="hover:bg-slate-800/60">
-                    <td class="p-3 font-bold text-amber-400 font-mono">${c.caseNum}</td>
-                    <td class="p-3">${claimantsList.length > 0 ? claimantsList[0].name : 'غير متوفر'} / ${defsList.length > 0 ? defsList[0].name : 'غير متوفر'}</td>
-                    <td class="p-3 font-mono text-slate-400">${c.dateStr}</td>
-                    <td class="p-3 text-xs text-rose-400">حُذفت بواسطة: <b>${c.deletedBy || 'غير معروف'}</b><br><span class="text-[9px] text-slate-500">${c.deletedAt || ''}</span></td>
+                    <td class="p-3 font-bold text-amber-400 font-mono">${window.escapeHTML(c.caseNum)}</td>
+                    <td class="p-3">${window.escapeHTML(claimants.length > 0 ? claimants[0].name : 'غير متوفر')} / ${window.escapeHTML(defendants.length > 0 ? defendants[0].name : 'غير متوفر')}</td>
+                    <td class="p-3 font-mono text-slate-400">${window.escapeHTML(c.dateStr)}</td>
+                    <td class="p-3 text-xs text-rose-400">حُذفت بواسطة: <b>${window.escapeHTML(c.deletedBy || 'غير معروف')}</b><br><span class="text-[9px] text-slate-500">${window.escapeHTML(c.deletedAt || '')}</span></td>
                     <td class="p-3 text-center">
                         ${canDeleteForever ? `<button onclick="permanentDeleteCase('${c.id}')" class="bg-rose-700 hover:bg-rose-600 text-white px-2 py-1 rounded text-xs shadow"><i class="fa-solid fa-trash-can"></i> حذف نهائي</button>` : '-'}
                     </td>
@@ -1633,13 +2482,12 @@
         }
 
         window.clearAllDeletedCases = function() {
-            const canDeleteForever = window.currentUser.role === 'مدير نظام' || window.currentUser.role === 'مدير إدارة';
-            if(!canDeleteForever) return;
+            if(!window.isAdminOrManager()) return;
             const count = (window.db.deletedCases || []).length;
             if(!count) return;
             if(!confirm(`تحذير خطير! سيتم حذف كافة القضايا المحذوفة (${count} قضية) نهائياً من الأرشيف بلا رجعة. هل أنت متأكد؟`)) return;
             window.db.deletedCases = [];
-            window.saveDB();
+            window.savePaths({ deletedCases: [] });
             window.logSystemActivity('مسح الأرشيف بالكامل', `تم حذف ${count} قضية من الأرشيف المحذوف نهائياً`, window.currentUser.fullName, window.currentUser.role);
             window.renderDeletedTable();
         }
@@ -1651,7 +2499,8 @@
                 const c = window.db.deletedCases[cIdx];
                 window.logSystemActivity('مسح نهائي', `تم مسح القضية ${c.caseNum} من الأرشيف نهائياً`, window.currentUser.fullName, window.currentUser.role);
                 window.db.deletedCases.splice(cIdx, 1);
-                window.saveDB(); window.renderDeletedTable();
+                window.savePaths({ deletedCases: window.db.deletedCases });
+                window.renderDeletedTable();
             }
         }
 
@@ -1659,9 +2508,9 @@
             const canDelete = window.currentUser.role === 'مدير نظام';
             document.getElementById('usersTbody').innerHTML = window.db.users.map(u => `
                 <tr class="hover:bg-slate-800/60">
-                    <td class="p-3 font-mono font-bold">${u.username}</td>
-                    <td class="p-3">${u.fullName}</td>
-                    <td class="p-3 text-amber-400 font-bold">${u.role}</td>
+                    <td class="p-3 font-mono font-bold">${window.escapeHTML(u.username)}</td>
+                    <td class="p-3">${window.escapeHTML(u.fullName)}</td>
+                    <td class="p-3 text-amber-400 font-bold">${window.escapeHTML(u.role)}</td>
                     <td class="p-3 font-mono text-emerald-400 font-bold">🏅 ${u.points||0}</td>
                     <td class="p-3 text-center flex justify-center gap-2">
                         <button onclick="openUserModal('${u.id}')" class="bg-blue-600 hover:bg-blue-500 text-white px-2 py-1 rounded text-xs shadow"><i class="fa-solid fa-pen"></i></button>
@@ -1671,6 +2520,8 @@
             document.getElementById('adminMsgDefendant').value = window.db.msg1DefendantTemplate || '';
             document.getElementById('adminMsgClaimant').value = window.db.msg1ClaimantTemplate || '';
             document.getElementById('adminMsg2').value = window.db.msg2Template || '';
+            document.getElementById('adminMsgBulkDefendant').value = window.db.msgBulkDefendantTemplate || defaultBulkDefendantTemplate;
+            document.getElementById('adminMsgBulkClaimant').value = window.db.msgBulkClaimantTemplate || defaultBulkClaimantTemplate;
         }
 
         window.insertTemplateVar = function(token) {
@@ -1685,13 +2536,20 @@
         }
 
         window.saveAdminTemplates = function() {
-            const role = window.currentUser?.role;
-            if(role !== 'مدير نظام' && role !== 'مدير إدارة') { alert('غير مسموح بتعديل صيغ الرسائل.'); return; }
+            if(!window.isAdminOrManager()) { alert('غير مسموح بتعديل صيغ الرسائل.'); return; }
             window.db.msg1DefendantTemplate = document.getElementById('adminMsgDefendant').value;
             window.db.msg1ClaimantTemplate = document.getElementById('adminMsgClaimant').value;
             window.db.msg2Template = document.getElementById('adminMsg2').value;
-            window.saveDB();
-            window.logActivity('تعديل صيغ الرسائل', 'تم تحديث قوالب رسائل الإخطار والتوعية');
+            window.db.msgBulkDefendantTemplate = document.getElementById('adminMsgBulkDefendant').value;
+            window.db.msgBulkClaimantTemplate = document.getElementById('adminMsgBulkClaimant').value;
+            window.savePaths({
+                msg1DefendantTemplate: window.db.msg1DefendantTemplate,
+                msg1ClaimantTemplate: window.db.msg1ClaimantTemplate,
+                msg2Template: window.db.msg2Template,
+                msgBulkDefendantTemplate: window.db.msgBulkDefendantTemplate,
+                msgBulkClaimantTemplate: window.db.msgBulkClaimantTemplate
+            });
+            window.logActivity('تعديل صيغ الرسائل', 'تم تحديث قوالب رسائل الإخطار والتوعية والرسائل المجمعة');
             alert('تم حفظ صيغ الرسائل بنجاح.');
         }
 
@@ -1701,7 +2559,7 @@
             const u = window.db.users.find(x => x.id === id);
             window.db.users = window.db.users.filter(x => x.id !== id);
             window.logSystemActivity('حذف حساب', `حذف حساب المستخدم: ${u?.fullName || id}`, window.currentUser.fullName, window.currentUser.role);
-            window.saveDB(); window.renderUsersTable();
+            window.savePaths({ users: window.db.users }); window.renderUsersTable();
         }
         
         window.openUserModal = function(id=null) {
@@ -1714,7 +2572,7 @@
             if(id) { 
                 const u = window.db.users.find(x=>x.id===id); 
                 document.getElementById('uName').value = u.fullName; 
-                document.getElementById('uRole').value = u.role; 
+                document.getElementById('uRole').value = window.isManagerRole(u.role) ? 'مدير الهيئة' : u.role; 
                 document.getElementById('uEmail').value = u.email ? u.email.replace('@eecourts.gov.eg', '') : '';
             } else { 
                 document.getElementById('uName').value = ''; 
@@ -1741,7 +2599,7 @@
             else { 
                 window.db.users.push({id:'usr_'+Date.now(), username:document.getElementById('uUser').value.trim(), fullName:document.getElementById('uName').value.trim(), email:emailInput, password:pass, role:document.getElementById('uRole').value, points:0, createdAt: new Date().toISOString()}); 
             }
-            window.saveDB(); window.closeModal('userModal'); window.renderUsersTable(); window.populateDropdowns();
+            window.savePaths({ users: window.db.users }); window.closeModal('userModal'); window.renderUsersTable(); window.populateDropdowns();
         }
 
         window.handleAddManualRep = function(e) {
@@ -1751,44 +2609,48 @@
             const phone = window.normalizePhone(document.getElementById('manualRepPhone').value);
             if(!entity || !phone) return;
             if(!window.db.representatives) window.db.representatives = [];
-            window.db.representatives.unshift({ id: Date.now() + Math.random(), entity, name, phone, creator: window.currentUser.fullName });
+            window.db.representatives.unshift({ id: 'rep_' + Date.now() + '_' + Math.random().toString(36).slice(2,6), entity, name, phone, creator: window.currentUser.fullName });
             window.logActivity('إضافة ممثل يدوياً', `إضافة جهة ${entity} (${phone})`);
-            window.saveDB();
+            window.savePaths({ representatives: window.db.representatives });
             e.target.reset();
             document.getElementById('manualRepName').value = 'ممثل قانوني';
             window.renderRepsTable();
         }
 
-        window.renderRepsTable = function() {
-            const tb = document.getElementById('repsTbody');
+        window.getFilteredReps = function() {
             const term = (document.getElementById('searchReps')?.value || '').trim().toLowerCase();
             const allReps = window.db.representatives || [];
-            const reps = term
-                ? allReps.filter(r =>
-                    String(r.entity || '').toLowerCase().includes(term) ||
-                    String(r.name || '').toLowerCase().includes(term) ||
-                    String(r.phone || '').toLowerCase().includes(term)
-                )
-                : allReps;
-            const isAdminOrManager = window.currentUser.role === 'مدير نظام' || window.currentUser.role === 'مدير إدارة';
+            if (!term) return allReps;
+            return allReps.filter(r =>
+                String(r.entity || '').toLowerCase().includes(term) ||
+                String(r.name || '').toLowerCase().includes(term) ||
+                String(r.phone || '').toLowerCase().includes(term)
+            );
+        }
+
+        window.renderRepsTable = function() {
+            const tb = document.getElementById('repsTbody');
+            const term = (document.getElementById('searchReps')?.value || '').trim();
+            const reps = window.getFilteredReps();
+            const isAdminOrManager = window.isAdminOrManager();
             
             if(reps.length === 0) tb.innerHTML = `<tr><td colspan="5" class="p-4 text-center text-slate-500">${term ? 'لا يوجد ممثلين مطابقين للبحث' : 'الدفتر فارغ'}</td></tr>`;
             else tb.innerHTML = reps.map(r => `
                 <tr class="hover:bg-slate-800/60">
-                    <td class="p-3 font-bold">${r.entity}</td>
-                    <td class="p-3 text-slate-300 text-[11px]">${r.name || 'ممثل قانوني'}</td>
-                    <td class="p-3 font-mono text-emerald-400">${r.phone}</td>
-                    <td class="p-3 text-center text-[10px] text-slate-400">${r.creator || 'مجهول'}</td>
+                    <td class="p-3 font-bold">${window.escapeHTML(r.entity)}</td>
+                    <td class="p-3 text-slate-300 text-[11px]">${window.escapeHTML(r.name || 'ممثل قانوني')}</td>
+                    <td class="p-3 font-mono text-emerald-400">${window.escapeHTML(r.phone)}</td>
+                    <td class="p-3 text-center text-[10px] text-slate-400">${window.escapeHTML(r.creator || 'مجهول')}</td>
                     <td class="p-3 text-center flex justify-center gap-2">
-                        ${isAdminOrManager ? `<button onclick="openEditRepModal('${r.id}')" class="text-blue-400 hover:text-blue-300 transition"><i class="fa-solid fa-pen"></i></button>` : ''}
-                        ${isAdminOrManager ? `<button onclick="deleteRep('${r.id}')" class="text-rose-500 hover:text-rose-400 transition"><i class="fa-solid fa-trash"></i></button>` : '-'}
+                        ${isAdminOrManager ? `<button onclick="openEditRepModal('${window.escapeHTML(r.id)}')" class="text-blue-400 hover:text-blue-300 transition"><i class="fa-solid fa-pen"></i></button>` : ''}
+                        ${isAdminOrManager ? `<button onclick="deleteRep('${window.escapeHTML(r.id)}')" class="text-rose-500 hover:text-rose-400 transition"><i class="fa-solid fa-trash"></i></button>` : '-'}
                     </td>
                 </tr>`).join(''); 
         }
 
         window.openEditRepModal = function(id) {
-            const r = window.db.representatives.find(x => x.id == id); if(!r) return;
-            document.getElementById('editRepId').value = id;
+            const r = window.db.representatives.find(x => String(x.id) === String(id)); if(!r) return;
+            document.getElementById('editRepId').value = r.id;
             document.getElementById('editRepEntity').value = r.entity;
             document.getElementById('editRepName').value = r.name || 'ممثل قانوني';
             document.getElementById('editRepPhone').value = r.phone;
@@ -1798,23 +2660,26 @@
         window.saveEditedRep = function(e) {
             e.preventDefault();
             const id = document.getElementById('editRepId').value;
-            const r = window.db.representatives.find(x => x.id == id);
-            if(r) { 
+            const rIdx = window.db.representatives.findIndex(x => String(x.id) === String(id));
+            if(rIdx > -1) { 
+                const r = window.db.representatives[rIdx];
                 r.entity = document.getElementById('editRepEntity').value.trim(); 
                 r.name = document.getElementById('editRepName').value.trim();
                 r.phone = window.normalizePhone(document.getElementById('editRepPhone').value); 
-                window.saveDB(); window.closeModal('editRepModal'); window.renderRepsTable(); 
+                window.savePaths({ [`representatives/${rIdx}`]: r }); window.closeModal('editRepModal'); window.renderRepsTable(); 
             }
         }
 
         window.deleteRep = function(id) {
             if(!confirm('هل أنت متأكد من حذف جهة الاتصال من الدفتر؟')) return;
-            window.db.representatives = window.db.representatives.filter(r => r.id != id);
-            window.saveDB(); window.renderRepsTable();
+            window.db.representatives = window.db.representatives.filter(r => String(r.id) !== String(id));
+            window.savePaths({ representatives: window.db.representatives }); window.renderRepsTable();
         }
 
         window.openRepModal = function(type, index) { 
-            window.activeRepTarget = { type, index }; 
+            window.activeRepTarget = { type, index, bulkCaseId: null, bulkRole: null, bulkPartyIdx: null, phoneOnly: false }; 
+            document.getElementById('repModalTitle').innerHTML = '<i class="fa-solid fa-address-book ml-1"></i> الدفتر (جهات الاتصال)';
+            document.getElementById('repSearch').value = '';
             document.getElementById('repModal').classList.remove('hidden'); 
             window.filterRepSearch(); 
         }
@@ -1823,15 +2688,15 @@
             const term = (document.getElementById('repSearch').value || '').toLowerCase(); 
             const reps = window.db.representatives || [];
             
-            const filtered = reps.filter(r => r.entity.toLowerCase().includes(term) || (r.name && r.name.toLowerCase().includes(term)));
+            const filtered = reps.filter(r => r.entity.toLowerCase().includes(term) || (r.name && r.name.toLowerCase().includes(term)) || (r.phone && String(r.phone).includes(term)));
             const list = document.getElementById('repList');
             
             if(filtered.length === 0) { list.innerHTML = '<p class="text-slate-500 text-xs text-center py-2">لا يوجد ممثلين...</p>'; return; }
             
             list.innerHTML = filtered.map(r => `
                 <div data-entity="${encodeURIComponent(r.entity)}" data-phone="${encodeURIComponent(r.phone)}" onclick="selectRepFromEl(this)" class="bg-slate-800 p-3 rounded cursor-pointer hover:bg-slate-700 mb-2 border border-slate-700 hover:border-amber-500 transition-all">
-                    <p class="text-amber-400 font-bold text-xs">${r.entity}</p>
-                    <p class="text-slate-300 text-[11px] mt-1"><i class="fa-solid fa-user-tie ml-1"></i>${r.name || 'ممثل قانوني'} <span class="mx-2 text-slate-500">|</span> <span class="font-mono text-emerald-400 font-bold">${r.phone}</span></p>
+                    <p class="text-amber-400 font-bold text-xs">${window.escapeHTML(r.entity)}</p>
+                    <p class="text-slate-300 text-[11px] mt-1"><i class="fa-solid fa-user-tie ml-1"></i>${window.escapeHTML(r.name || 'ممثل قانوني')} <span class="mx-2 text-slate-500">|</span> <span class="font-mono text-emerald-400 font-bold">${window.escapeHTML(r.phone)}</span></p>
                 </div>
             `).join(''); 
         }
@@ -1843,12 +2708,36 @@
         }
 
         window.selectRep = function(name, phone) { 
-            const type = window.activeRepTarget.type; 
-            const idx = window.activeRepTarget.index;
+            const target = window.activeRepTarget || {};
+            const cleanPhone = window.normalizePhone(phone);
+
+            if (target.type === 'detail_phone' && target.phoneInputId) {
+                const phoneEl = document.getElementById(target.phoneInputId);
+                if (phoneEl) phoneEl.value = cleanPhone;
+                window.closeModal('repModal');
+                window.showToast('تم تحديث رقم هاتف الطرف من سجل الممثلين.', 'success');
+                return;
+            }
+
+            if(target.type === 'bulk') {
+                const c = (window.pendingBulkCases || []).find(x => x.id === target.bulkCaseId);
+                if(c) {
+                    const list = target.bulkRole === 'defendant' ? c.defendants : c.claimants;
+                    if(list && list[target.bulkPartyIdx]) {
+                        list[target.bulkPartyIdx].name = name;
+                        list[target.bulkPartyIdx].phone = cleanPhone;
+                    }
+                }
+                window.closeModal('repModal');
+                window.openMissingCaseNumbersModal();
+                return;
+            }
+            const type = target.type; 
+            const idx = target.index;
             const nameEl = document.getElementById(`${type}Name_${idx}`);
             const phoneEl = document.getElementById(`${type}Phone_${idx}`);
             if(nameEl) nameEl.value = name;
-            if(phoneEl) phoneEl.value = phone;
+            if(phoneEl) phoneEl.value = cleanPhone;
             window.closeModal('repModal'); 
         }
     </script>
