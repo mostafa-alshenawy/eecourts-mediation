@@ -211,7 +211,12 @@
         window.formatDateDDMMYYYY = function(dateString) { if (!dateString) return ''; const parts = dateString.split('-'); if(parts.length === 3) return `${parts[2]}/${parts[1]}/${parts[0]}`; return dateString; }
         window.parseDDMMYYYYToISO = function(ddmmyyyy) {
             if(!ddmmyyyy) return '';
-            const parts = window.toLatinDigits(ddmmyyyy).trim().split('/');
+            const cleaned = window.toLatinDigits(ddmmyyyy).trim();
+            if (/^\d{4}-\d{1,2}-\d{1,2}$/.test(cleaned)) {
+                const p = cleaned.split('-');
+                return `${p[0].padStart(4,'0')}-${p[1].padStart(2,'0')}-${p[2].padStart(2,'0')}`;
+            }
+            const parts = cleaned.split(/[\/\-]/);
             if(parts.length === 3) return `${parts[2].padStart(4,'0')}-${parts[1].padStart(2,'0')}-${parts[0].padStart(2,'0')}`;
             return '';
         }
@@ -230,7 +235,23 @@
             const parts = dateString.split('-').map(Number);
             const dt = parts.length === 3 ? new Date(parts[0], parts[1] - 1, parts[2]) : new Date(dateString);
             if (Number.isNaN(dt.getTime())) return '';
-            return new Intl.DateTimeFormat('ar-EG', { weekday: 'long' }).format(dt);
+            const arabicWeekdays = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+            return arabicWeekdays[dt.getDay()] || '';
+        }
+        window.normalizeArabicDayName = function(dayStr) {
+            return String(dayStr || '')
+                .replace(/[\u064B-\u065F]/g, '')
+                .replace(/[أإآ]/g, 'ا')
+                .replace(/ى/g, 'ي')
+                .replace(/ة/g, 'ه')
+                .replace(/\s+/g, '')
+                .trim()
+                .toLowerCase();
+        }
+        window.resolveWeekdayFromDateStr = function(dateStr, fallbackDayStr = '') {
+            const iso = window.parseDDMMYYYYToISO(dateStr);
+            const computed = iso ? window.getDayNameFromDate(iso) : '';
+            return computed || fallbackDayStr || '';
         }
         window.generateVerificationCode = function() { return 'WAC-' + Date.now().toString().slice(-4) + '-' + Math.random().toString(36).substring(2, 5).toUpperCase(); }
 
@@ -295,14 +316,33 @@
 
                 const sessionDates = window.getCaseSessionDates(c);
                 return sessionDates.some(dStr => {
-                    const iso = window.parseDDMMYYYYToISO(dStr);
-                    const dayName = iso ? window.getDayNameFromDate(iso) : '';
+                    const dayName = window.resolveWeekdayFromDateStr(dStr);
                     if (!dayName) return false;
-                    return judgeSchedules.some(s => s.day === dayName && s.sec === c.secretaryName && c.creator === s.sec);
+                    const normDay = window.normalizeArabicDayName(dayName);
+                    return judgeSchedules.some(s => window.normalizeArabicDayName(s.day) === normDay && s.sec === c.secretaryName && c.creator === s.sec);
                 });
             }
 
             return c.creator === user.fullName;
+        }
+
+        window.resolveMessageSecretaryName = function(c, overrideDateStr = '') {
+            const user = window.currentUser;
+            if (!user) return '';
+            if (user.role === 'أمين سر') return user.fullName || '';
+
+            const dateStr = overrideDateStr || c?.dateStr || '';
+            const dayName = window.resolveWeekdayFromDateStr(dateStr, c?.dayStr || '');
+            if (!dayName) return '';
+
+            const normDay = window.normalizeArabicDayName(dayName);
+            const schedules = window.db?.schedules || [];
+            const matched = schedules.find(s =>
+                window.normalizeArabicDayName(s.day) === normDay &&
+                s.judge === user.fullName &&
+                s.sec
+            );
+            return matched ? matched.sec : '';
         }
 
         window.isPastDate = function(dateString) {
@@ -2008,7 +2048,11 @@
 
             const isDefendant = role === 'defendant';
             const roleLabel = isDefendant ? 'مدعى عليه' : 'مدعي';
-            const caseLines = cases.map((c, idx) => `${idx + 1}- دعوى رقم (${c.caseNum}) — الساعة ${c.timeStr || '10:00 صباحاً'} — أمين السر: ${c.secretaryName || 'غير محدد'}`).join('\n');
+            const caseLines = cases.map((c, idx) => {
+                const secName = window.resolveMessageSecretaryName(c, sessionDate);
+                const secPart = secName ? ` — أمين السر: ${secName}` : '';
+                return `${idx + 1}- دعوى رقم (${c.caseNum}) — الساعة ${c.timeStr || '10:00 صباحاً'}${secPart}`;
+            }).join('\n');
             const template = isDefendant
                 ? (window.db.msgBulkDefendantTemplate || defaultBulkDefendantTemplate)
                 : (window.db.msgBulkClaimantTemplate || defaultBulkClaimantTemplate);
@@ -2226,17 +2270,24 @@
             const tmpl = targetType === 'defendant' ? window.db.msg1DefendantTemplate : window.db.msg1ClaimantTemplate;
             const allClaimantsString = claimantsList.map(cl => cl.name).join(' و ') || 'غير محدد';
             const allDefsString = defsList.map(d => d.name).join(' و ') || 'غير محدد';
+            const dayName = window.resolveWeekdayFromDateStr(c.dateStr, c.dayStr || '');
+            const resolvedSecretary = window.resolveMessageSecretaryName(c);
 
-            return tmpl
+            let out = tmpl
                 .replace(/\[اسم المدعى عليه\]/g, targetType === 'defendant' ? targetName : allDefsString)
                 .replace(/\[اسم المدعي\]/g, targetType === 'claimant' ? targetName : allClaimantsString)
                 .replace(/\[رقم الدعوى\]/g, c.caseNum)
-                .replace(/\[اليوم\]/g, c.dayStr || '')
+                .replace(/\[اليوم\]/g, dayName)
                 .replace(/\[التاريخ\]/g, c.dateStr || '')
                 .replace(/\[الساعة\]/g, c.timeStr || '')
-                .replace(/\[اسم أمين السر\]/g, c.secretaryName || 'غير محدد')
-                .replace(/\[رابط المحكمة\]/g, 'https://maps.app.goo.gl/Bp8cKHfzuBj5fniy7')
-                + "\n\nموقع المحكمة: https://maps.app.goo.gl/Bp8cKHfzuBj5fniy7";
+                .replace(/\[اسم أمين السر\]/g, resolvedSecretary)
+                .replace(/\[رابط المحكمة\]/g, 'https://maps.app.goo.gl/Bp8cKHfzuBj5fniy7');
+
+            if (!resolvedSecretary) {
+                out = out.replace(/^.*أمين السر المختص:.*$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
+            }
+
+            return out + "\n\nموقع المحكمة: https://maps.app.goo.gl/Bp8cKHfzuBj5fniy7";
         }
 
         window.prepWA = function(caseId, targetType, targetIndex) {
